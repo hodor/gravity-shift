@@ -1,0 +1,2040 @@
+-- Plays the growth model: a ball bouncing between a floor and a stack of lines
+-- of different strengths, with gravity the player shifts to build the speed
+-- to break them. The camera follows the ball and the stack moves past it.
+-- Draws with render debug lines and shows the counts in the hud label.
+-- action (space) or touch shifts gravity. confirm (enter) restarts the level,
+-- or moves on to the next one once it is clear; back (esc) restarts from level 1.
+local growth = require("main.growth")
+local view = require("main.view")
+local debris = require("main.debris")
+local fx = require("main.fx")
+local breakfx = require("main.breakfx")
+local entry = require("main.entry")
+local squash = require("main.squash")
+local heat = require("main.heat")
+local energy = require("main.energy")
+local units = require("main.units")
+local keep = require("main.keep")
+local figures = require("main.figures")
+
+-- Seconds a restart key waits for its confirming second press.
+local RESET_CONFIRM = 2
+
+-- Event log for playtesting in the editor console; the browser build keeps
+-- its console quiet.
+local log = sys.get_sys_info().system_name == "HTML5" and function() end or print
+
+local challenge = require("main.challenge")
+local pickups = require("main.pickups")
+local sfx = require("main.sfx")
+local levels = require("main.levels")
+local run = require("main.run")
+local hud = require("main.hud")
+
+
+-- Tuning numbers for the look and feel.
+local K = {}
+K.records = require("main.records") -- the player's best results
+K.GAME_SPEED = 0.9     -- the whole game runs at this share of real time
+K.BUBBLES = 24          -- bubbles rising through each liquid zone on screen
+K.BALL_BUBBLES = 30     -- most bubbles trailing the ball in a liquid
+K.STREAKS_MAX = 24
+K.PERSON_STEP = 1.3     -- metres from the ball's column to the person, inside the room
+K.RELEASE_HEIGHT = 1.3  -- metres: the ball leaves the person's hand below this       -- most wind streaks on screen
+K.STREAK_EVERY = 60      -- one more streak per this many pixels/s of ball speed
+K.SPEED_SHAKE_MAX = 0.18 -- the most shake speed alone causes
+K.SPEED_SHAKE_PX = 20000 -- pixels/s of ball speed for that shake
+K.SHAKE_DECAY = 3
+K.FLASH_DECAY = 6
+K.TRAIL_LENGTH = 36   -- frames of the ball's path kept for its trail
+K.ARROW_SPACING = 70  -- pixels between gravity chevrons
+K.ARROW_SPEED = 90    -- pixels per second the chevrons drift with gravity
+K.SHIFT_GLOW_DECAY = 3
+-- Screen layout, in game pixels (960x640).
+local UI = {
+	METER_X = 30, METER_Y = 580, -- bottom-left corner of the force bar, at the top of the left panel
+	PANEL_RIGHT = 265,          -- left panel text wraps before this x, clear of the tunnel art
+	METER_WIDTH = 300,          -- pixels of the force bar
+	METER_THICK = 12,           -- pixel rows of the force bar
+	LETTERBOX = 24,             -- pixel rows of each black bar in slow motion
+	MAP_X = 880,                -- x of the tunnel map's centre line, on the right
+	MAP_HALF = 22,              -- half the width of the tunnel map
+	MAP_BOTTOM = 80, MAP_TOP = 580, -- the tunnel map's ends
+	GRAVITY_X = 52, GRAVITY_Y = 215, -- centre of the gravity arrow in the left panel
+	HINT_X = 30, HINT_Y = 300,  -- top-left of the teaching hints in the left panel
+	STATS_X = 20, STATS_TOP = 150, -- top-left of the chain and score block (the hud label), at the bottom of the left panel
+	STATS_BAR = 300,            -- pixels of the bar toward the best chain
+	STATS_RIGHT = 430,          -- the stats block stays left of this x, clear of the banner
+}
+K.HINT_HOLD = 4       -- seconds a teaching hint stays once shown
+K.HINT_FADE = 0.4     -- seconds a teaching hint takes to fade in and out
+local UI_Z = 0.5          -- depth of screen UI lines; the render script draws them unblurred
+K.EDGE_FLASH_DECAY = 3 -- how fast the coloured screen edge fades after a shift
+K.ENTRY_FLOOR_Y = 70  -- screen y of the floor while an entry holds the camera on it
+K.FOCUS_RELEASE = 0.25 -- seconds the camera takes to swing back to the ball after a focus
+K.FOCUS_LINES = 3.5    -- lines per second the ball crosses during a big break's slow motion
+K.FOCUS_PAST = 4       -- lines past the end of the broken block where the slow motion ends
+K.FOCUS_LONGEST = 6    -- seconds a big break's slow motion lasts at most
+K.ZOOM_RATE = 2.5      -- how fast the zoom eases toward its target, per second
+K.LAUNCH_SLOWMO = 1.6  -- seconds of slow motion when the elastic floor throws the ball
+K.SLOW_CHARGE = 5.25   -- seconds of slow motion a SLOW-MO item stores
+K.SLOW_SCALE = 0.3     -- speed of time while the player spends stored slow motion
+K.PUMP_MEMORY = 2      -- seconds after a bounce the ball still counts as pumping
+K.GHOSTS = 8          -- afterimages of the ball in slow motion
+K.CUE_LEAD = 0.5      -- seconds before a bounce the closing ring appears
+K.CUE_REACH = 70      -- pixels from the ball the closing ring starts at
+K.GRADE_LIFE = 0.7    -- seconds a timing word stays
+K.HITSTOP_BASE = 0.04 -- seconds the world freezes when a wall breaks, plus
+K.HITSTOP_PER_FORCE = 0.03 -- this much per unit of the wall's force
+K.SLOWMO_TIME = 1.05  -- seconds of slow motion when the ball enters a tunnel
+K.SLOWMO_SCALE = 0.25 -- speed of time during slow motion
+K.LEAD_RATE = 5       -- how fast the camera's look-ahead follows, per second
+K.NUDGE_PIXELS = 7    -- how far a shift jolts the ball toward the new gravity
+K.CHAIN_MILESTONES = { 100, 250, 500, 1000, 2000 }
+K.SMASH_MIN = 2        -- chain length from which the chain block takes the top of the screen
+K.CHAIN_HOLD = 1       -- seconds the chain block stays after a chain ends
+K.CHAIN_SHRINK = 0.35  -- seconds at the end of that hold the label takes to shrink back to normal size
+K.POP_LIFE = 1.5       -- seconds the score pop stays
+K.RATE_WINDOW = 0.5    -- seconds of play the lines per second reading averages over
+K.GLYPH_WIDTH = 8.5    -- pixels one hud label character is wide at scale 1
+K.LABEL_LINE = 16      -- pixels one hud label line is tall at scale 1
+
+local WHITE = vmath.vector4(1, 1, 1, 1)
+local BLACK = vmath.vector4(0, 0, 0, 1)
+local BALL = vmath.vector4(1, 0.75, 0.25, 1)
+-- How the ball looks made of something other than rubber.
+-- Colours of smoke, steam and water, and of the ball made of something other
+-- than rubber.
+local COL = {
+	SMOKE = vmath.vector4(0.35, 0.33, 0.32, 0.5),
+	WATER_FILL = vmath.vector4(0.15, 0.45, 0.95, 0.16),
+	WATER_EDGE = vmath.vector4(0.45, 0.75, 1, 0.9),
+	STEAM = vmath.vector4(0.92, 0.95, 1, 0.7),
+}
+COL.MATERIAL = {
+	iron = vmath.vector4(0.72, 0.74, 0.8, 1),
+	tungsten = vmath.vector4(0.55, 0.58, 0.68, 1),
+	diamond = vmath.vector4(0.75, 1, 0.98, 1),
+}
+local TRAIL = vmath.vector4(1, 0.5, 0.2, 1)
+local TICK = vmath.vector4(0.4, 0.4, 0.5, 1)
+local TICK_MAJOR = vmath.vector4(0.8, 0.8, 0.9, 1)
+local GRAVITY_DOWN = vmath.vector4(0.35, 0.55, 1, 1)
+local GRAVITY_UP = vmath.vector4(1, 0.4, 0.55, 1)
+local CLANG = vmath.vector4(1, 0.3, 0.2, 1)
+local READY = vmath.vector4(0.4, 1, 0.5, 1)
+local CUE = vmath.vector4(0.4, 1, 0.5, 1)
+local LATE = vmath.vector4(1, 0.6, 0.2, 1)
+local CORE = vmath.vector4(0.8, 0.45, 1, 1)
+
+-- How each line type looks: colour, pixel rows thick, pixels it sticks out
+-- past each tunnel wall, and a darker detail colour (card fibres, wood grain,
+-- steel rivets). Paper is faint so every stronger material stands out.
+local LOOK = {
+	paper = { color = vmath.vector4(0.85, 0.83, 0.75, 0.55), rows = 1, out = 0 },
+	card = { color = vmath.vector4(0.95, 0.68, 0.3, 1), rows = 4, out = 10,
+		detail = vmath.vector4(0.6, 0.4, 0.15, 1), label = "CARD" },
+	wood = { color = vmath.vector4(0.85, 0.45, 0.15, 1), rows = 7, out = 18,
+		detail = vmath.vector4(0.45, 0.2, 0.05, 1), label = "WOOD" },
+	steel = { color = vmath.vector4(0.75, 0.88, 1, 1), rows = 9, out = 26,
+		detail = vmath.vector4(0.3, 0.38, 0.5, 1), label = "STEEL" },
+	glass = { color = vmath.vector4(0.7, 0.95, 1, 0.75), rows = 4, out = 12,
+		detail = vmath.vector4(1, 1, 1, 1), cracks = vmath.vector4(1, 1, 1, 1), label = "GLASS" },
+	brick = { color = vmath.vector4(0.75, 0.3, 0.2, 1), rows = 8, out = 20,
+		detail = vmath.vector4(0.9, 0.8, 0.7, 1), cracks = vmath.vector4(0.15, 0.05, 0.02, 1), label = "BRICK" },
+	concrete = { color = vmath.vector4(0.68, 0.68, 0.66, 1), rows = 10, out = 28,
+		detail = vmath.vector4(0.45, 0.45, 0.43, 1), cracks = vmath.vector4(0.1, 0.1, 0.1, 1), label = "CONCRETE" },
+	titanium = { color = vmath.vector4(0.85, 0.85, 0.95, 1), rows = 11, out = 32,
+		detail = vmath.vector4(0.55, 0.55, 0.7, 1), label = "TITANIUM" },
+	stone = { color = vmath.vector4(0.6, 0.58, 0.55, 1), rows = 11, out = 30,
+		detail = vmath.vector4(0.35, 0.33, 0.3, 1), label = "STONE" },
+	diamond = { color = vmath.vector4(0.55, 1, 0.95, 1), rows = 14, out = 40,
+		detail = vmath.vector4(1, 1, 1, 1), label = "DIAMOND" },
+	obsidian = { color = vmath.vector4(0.3, 0.2, 0.4, 1), rows = 12, out = 36,
+		detail = vmath.vector4(0.8, 0.5, 1, 1), label = "OBSIDIAN" },
+	iron_ore = { color = vmath.vector4(0.55, 0.5, 0.48, 1), rows = 8, out = 34,
+		detail = vmath.vector4(0.85, 0.88, 0.95, 1), label = "IRON ORE: iron ball" },
+	tungsten_ore = { color = vmath.vector4(0.45, 0.45, 0.5, 1), rows = 9, out = 36,
+		detail = vmath.vector4(1, 0.95, 0.7, 1), label = "TUNGSTEN ORE: tungsten ball" },
+	core = { color = CORE, rows = 8, out = 34,
+		detail = vmath.vector4(1, 0.9, 1, 1), label = "STRONGER GRAVITY" },
+	crate = { color = vmath.vector4(0.7, 0.5, 0.25, 1), rows = 6, out = 4,
+		detail = vmath.vector4(1, 0.85, 0.35, 1), label = "CRATE: items inside" },
+	spring = { color = vmath.vector4(0.3, 1, 0.75, 1), rows = 6, out = 34,
+		detail = vmath.vector4(0.1, 0.45, 0.3, 1), label = "SPRING: elastic floor" },	-- Fantasy materials, from the late levels on: bright, thick and wide.
+	mythril = { color = vmath.vector4(0.75, 0.95, 1, 1), rows = 14, out = 42,
+		detail = vmath.vector4(1, 1, 1, 1), label = "MYTHRIL" },
+	beskar = { color = vmath.vector4(0.6, 0.65, 0.75, 1), rows = 14, out = 42,
+		detail = vmath.vector4(0.95, 0.95, 1, 1), label = "BESKAR" },
+	skyiron = { color = vmath.vector4(0.45, 0.6, 0.95, 1), rows = 14, out = 42,
+		detail = vmath.vector4(0.8, 0.9, 1, 1), label = "SKYIRON" },
+	adamantine = { color = vmath.vector4(0.95, 0.8, 0.4, 1), rows = 14, out = 42,
+		detail = vmath.vector4(1, 1, 0.8, 1), label = "ADAMANTINE" },
+	orichalcum = { color = vmath.vector4(1, 0.55, 0.25, 1), rows = 14, out = 42,
+		detail = vmath.vector4(1, 0.9, 0.5, 1), label = "ORICHALCUM" },
+	dragonscale = { color = vmath.vector4(0.85, 0.15, 0.2, 1), rows = 14, out = 42,
+		detail = vmath.vector4(1, 0.7, 0.2, 1), label = "DRAGONSCALE" },
+	kryptonite = { color = vmath.vector4(0.3, 1, 0.35, 1), rows = 14, out = 42,
+		detail = vmath.vector4(0.8, 1, 0.8, 1), label = "KRYPTONITE" },
+	vibranium = { color = vmath.vector4(0.55, 0.35, 0.95, 1), rows = 14, out = 42,
+		detail = vmath.vector4(0.85, 0.75, 1, 1), label = "VIBRANIUM" },
+	adamantium = { color = vmath.vector4(0.8, 0.82, 0.88, 1), rows = 14, out = 42,
+		detail = vmath.vector4(0.4, 0.42, 0.5, 1), label = "ADAMANTIUM" },
+	worldtree = { color = vmath.vector4(0.35, 0.75, 0.3, 1), rows = 14, out = 42,
+		detail = vmath.vector4(0.8, 0.6, 0.3, 1), label = "WORLD TREE" },
+	alchemical = { color = vmath.vector4(1, 0.85, 0.2, 1), rows = 14, out = 42,
+		detail = vmath.vector4(1, 0.4, 0.9, 1), label = "ALCHEMICAL" },
+	aether = { color = vmath.vector4(0.9, 0.75, 1, 1), rows = 14, out = 42,
+		detail = vmath.vector4(1, 1, 1, 1), label = "AETHER" },
+}
+
+-- The charged floor's colour.
+local SPRING_FLOOR = vmath.vector4(0.3, 1, 0.75, 1)
+local SLOW_COLOR = vmath.vector4(0.55, 0.85, 1, 1)
+local PERSON = vmath.vector4(1, 1, 1, 1)
+-- How the person who throws the ball is dressed (one of figures.LOOKS), when
+-- the H key has picked a look; nil dresses them for the level
+-- (figures.look_for_level).
+local person_look = nil
+
+-- How each medium looks: fill, surface colour, wave height and speed, how
+-- fast its specks rise, and its name.
+local MEDIUM_LOOK = {
+	water = { fill = vmath.vector4(0.15, 0.45, 0.95, 0.16), edge = vmath.vector4(0.45, 0.75, 1, 0.9),
+		wave = 2.5, speed = 5, rise = 1, label = "WATER" },
+	oil = { fill = vmath.vector4(0.35, 0.25, 0.05, 0.28), edge = vmath.vector4(0.85, 0.65, 0.2, 0.9),
+		wave = 1.5, speed = 2.5, rise = 0.5, label = "OIL" },
+	honey = { fill = vmath.vector4(0.85, 0.55, 0.05, 0.25), edge = vmath.vector4(1, 0.75, 0.2, 0.95),
+		wave = 1, speed = 0.8, rise = 0.15, label = "HONEY" },
+	helium = { fill = vmath.vector4(0.9, 0.6, 0.95, 0.06), edge = vmath.vector4(1, 0.8, 1, 0.5),
+		wave = 0, speed = 3, rise = 2.5, label = "HELIUM: less drag" },
+}
+
+-- A line in the world, which the render script blurs in slow motion.
+-- One message reused for every line: msg.post copies it, so no garbage is
+-- made per line.
+local LINE_MSG = { start_point = vmath.vector3(), end_point = vmath.vector3(), color = vmath.vector4() }
+local DRAW_LINE = hash("draw_line")
+
+-- The world's zoom as a share of the closest zoom. Everything in the world
+-- shrinks with it (the ball, wall thickness), so zooming out reads as seeing
+-- more of the tunnel from further away. BALL_R is the ball's drawn radius:
+-- its radius in metres times the view's pixels per metre.
+local ZOOM = 1
+local BALL_R = 13
+K.BALL_R_MIN = 2
+local RENDER = msg.url("@render:")
+
+-- Frame cost, printed every PERF_EVERY seconds: frames per second, lines
+-- posted per frame and milliseconds spent in update.
+local PERF = { lines = 0, frames = 0, ms = 0, since = 0, worst = 0 }
+local PERF_EVERY = 2
+
+-- True below the floor, where the world is drawn upside down: a level below
+-- is a level whose heights run downward (main/run.lua).
+K.FLIP = false
+
+local function line(x1, y1, x2, y2, color)
+	if K.FLIP then y1, y2 = view.HEIGHT - y1, view.HEIGHT - y2 end
+	local a, b = LINE_MSG.start_point, LINE_MSG.end_point
+	a.x, a.y, a.z = x1, y1, 0
+	b.x, b.y, b.z = x2, y2, 0
+	LINE_MSG.color = color
+	PERF.lines = PERF.lines + 1
+	msg.post(RENDER, DRAW_LINE, LINE_MSG)
+end
+
+-- A line of screen UI, which always draws sharp over the world.
+local function ui_line(x1, y1, x2, y2, color)
+	local a, b = LINE_MSG.start_point, LINE_MSG.end_point
+	a.x, a.y, a.z = x1, y1, UI_Z
+	b.x, b.y, b.z = x2, y2, UI_Z
+	LINE_MSG.color = color
+	PERF.lines = PERF.lines + 1
+	msg.post(RENDER, DRAW_LINE, LINE_MSG)
+end
+
+-- Fills a UI rectangle with horizontal lines half a pixel apart, so no gaps
+-- show when the window is larger than the game's resolution.
+local function fill(x1, y1, x2, y2, color)
+	for y = y1, y2, 0.8 do ui_line(x1, y, x2, y, color) end
+end
+
+-- Sound family of a hit on a line type with no hit sound of its own.
+local HIT_SOUND = { paper = "rip", crate = "hit_wood", iron_ore = "hit_stone", tungsten_ore = "hit_stone", mass = "hit_steel", core = "hit_glass" }
+
+-- Pixel thickness of a wall of this look at the current zoom.
+-- A wall's drawn thickness in pixels: its real thickness at the view's
+-- pixels per metre, never under two rows so it stays visible. Without a
+-- line, the material look's own thickness at this zoom.
+local function wall_rows(look, s, i)
+	if s and i then
+		return math.max(K.WALL_ROWS_MIN or 2, math.floor(growth.line_thickness(s, i) * view.SPACING + 0.5))
+	end
+	return view.wall_rows(look.rows)
+end
+
+local function mix(a, b, k)
+	return vmath.vector4(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.z + (b.z - a.z) * k, a.w + (b.w - a.w) * k)
+end
+
+-- Draws text at a point in game coordinates (960x640). Debug text is laid
+-- out in window pixels, which differ from game coordinates when the window
+-- is resized or the desktop is scaled, so the position is scaled to match.
+local function text(str, x, y, color)
+	local w, h = window.get_size()
+	msg.post("@render:", "draw_debug_text", {
+		text = str, position = vmath.vector3(x * w / view.WIDTH, y * h / view.HEIGHT, 0), color = color,
+	})
+end
+
+-- Text at a point in the world, upside down with it below the floor: the
+-- point moves, the letters stay upright.
+function K.wtext(str, x, y, color)
+	if K.FLIP then y = view.HEIGHT - y end
+	text(str, x, y, color)
+end
+
+-- Text of an elastic floor holding `n` launches.
+local function elastic_text(n)
+	return string.format("ELASTIC FLOOR: %d %s", n, n == 1 and "launch" or "launches")
+end
+
+-- A small bubble: an eight-sided ring with a highlight at its top left.
+local function bubble(x, y, r, color)
+	local px, py = x + r, y
+	for k = 1, 8 do
+		local a = k / 8 * 2 * math.pi
+		local nx, ny = x + r * math.cos(a), y + r * math.sin(a)
+		line(px, py, nx, ny, color)
+		px, py = nx, ny
+	end
+	line(x - r * 0.4, y + r * 0.4, x - r * 0.1, y + r * 0.6, color)
+end
+
+local function circle(x, y, r, color)
+	local n = r > 30 and 24 or 14
+	for k = 0, n - 1 do
+		local a1, a2 = k / n * 2 * math.pi, (k + 1) / n * 2 * math.pi
+		line(x + r * math.cos(a1), y + r * math.sin(a1), x + r * math.cos(a2), y + r * math.sin(a2), color)
+	end
+end
+
+-- The word and colour for a shift pressed at a given shift_value.
+local GRADES = {
+	{ min = 0.75, text = "PERFECT", color = vmath.vector4(0.4, 1, 0.5, 1) },
+	{ min = 0.35, text = "GOOD", color = vmath.vector4(0.7, 1, 0.4, 1) },
+	{ min = 1e-9, text = "OK", color = vmath.vector4(1, 0.95, 0.5, 1) },
+}
+local function grade(value)
+	for _, g in ipairs(GRADES) do
+		if value >= g.min then return g end
+	end
+	if value < 0 then return { text = "LATE", color = vmath.vector4(1, 0.6, 0.2, 1) } end
+	return nil
+end
+
+-- The floor across the tunnel. Charged by springs, it is green with coils
+-- under it, and it bends only when the ball hits it: it wobbles after it
+-- throws the ball.
+local function draw_floor(self, s, cam, oy, left, right, cx, lift)
+	if (s.broken_below or 0) > 0 then return end
+	local floor_y = view.height_to_y(cam, 0) + oy + (lift or 0)
+	if floor_y < -20 then return end
+	local slab = growth.line_type(s, -1)
+	if slab then
+		-- The floor's slab under it, at its true thickness, cracking as it wears.
+		local look = LOOK[slab.name]
+		local rows = wall_rows(look, s, -1)
+		local x1, x2 = left - 40, right + 40
+		for r = 1, rows do line(x1, floor_y - r, x2, floor_y - r, look.color) end
+		for x = x1 + 3, x2 - 3, 7 do
+			local r = 1 + (x * 13) % math.max(1, rows - 1)
+			line(x, floor_y - r, x + 1, floor_y - r, look.detail)
+		end
+		local worn = s.wear[-1]
+		if worn and look.cracks then
+			for k = 1, math.min(worn, 8) do
+				local x = x1 + 40 + ((k * 53) % math.floor(x2 - x1 - 80))
+				local px, py = x, floor_y
+				for z = 1, 5 do
+					local nx, ny = px + ((k + z) % 2 == 0 and 5 or -5), floor_y - z * math.max(rows + 8, 20) / 5
+					line(px, py, nx, ny, look.cracks)
+					px, py = nx, ny
+				end
+			end
+		end
+		local label = string.format("%s FLOOR, %d cm", look.label, math.floor(growth.line_thickness(s, -1) * 100 + 0.5))
+		if worn and look.cracks then
+			label = label .. string.format(" (%d%% weaker)", math.floor(100 * (1 - (1 - slab.wear) ^ worn) + 0.5))
+		end
+		K.wtext(label, x2 + 8, floor_y - rows - 4, look.color)
+	end
+	local charged = s.spring > 0
+	local color = charged and SPRING_FLOOR or WHITE
+	local dip = 18 * self.floor_bend * math.cos(self.floor_bend_age * 38)
+	local x1, x2 = left - 40, right + 40
+	local step = 8
+	for k = 0, 3 do
+		local px, py
+		for x = x1, x2, step do
+			local d = (x - cx) / 70
+			local y = floor_y - k - dip * math.max(0, 1 - d * d)
+			if px then line(px, py, x, y, color) end
+			px, py = x, y
+		end
+	end
+	if charged then
+		-- Coils under the floor, one per charge.
+		for c = 1, s.spring do
+			local x = cx + (c - (s.spring + 1) / 2) * 34
+			for z = 0, 3 do
+				local ya, yb = floor_y - 6 - z * 6, floor_y - 9 - z * 6
+				line(x - 10, ya, x + 10, yb, color)
+				line(x + 10, yb, x - 10, yb - 3, color)
+			end
+		end
+		K.wtext(elastic_text(s.spring), x2 + 8, floor_y + 4, color)
+	end
+end
+
+-- Where gravity will stop the ball and turn it around, while gravity points
+-- against its motion: a dashed line across the tunnel marked TOP (or STOP
+-- when falling), or an arrow at the screen edge with the lines left when it
+-- is off screen. Returns the height, or nil.
+local function draw_turn(s, cam, oy, left, right, color)
+	local h = growth.turn_height(s)
+	if not h or h < 0 then return nil end
+	local word = "BALL TURNS"
+	local y = view.height_to_y(cam, h) + oy
+	local x1, x2 = left - 50, right + 50
+	if y >= 0 and y <= view.HEIGHT then
+		for x = x1, x2, 14 do
+			for k = 0, 1 do line(x, y + k, math.min(x + 8, x2), y + k, color) end
+		end
+		K.wtext(word .. " HERE", x2 + 6, y + 6, color)
+	else
+		local edge = y > view.HEIGHT and view.HEIGHT - 20 or 20
+		local d = y > view.HEIGHT and 1 or -1
+		local cx = (left + right) / 2
+		for k = 0, 2 do
+			line(cx - 14, edge - 10 * d + k * d, cx, edge + k * d, color)
+			line(cx, edge + k * d, cx + 14, edge - 10 * d + k * d, color)
+		end
+		K.wtext(string.format("%s in %s lines", word, view.format(math.abs(h - s.height))), cx + 22, edge + 6, color)
+	end
+	return h
+end
+
+-- Colour of an item by what it holds.
+local function item_color(def)
+	if def.kind == "elastic" then return SPRING_FLOOR end
+	if def.kind == "gravity" then return CORE end
+	if def.kind == "slow" then return SLOW_COLOR end
+	if def.kind == "ball" then return COL.MATERIAL[def.ball] or BALL end
+	return WHITE
+end
+
+-- Ring colour of each rarity.
+local RARITY = {
+	common = vmath.vector4(0.85, 0.85, 0.85, 1),
+	rare = vmath.vector4(0.35, 0.65, 1, 1),
+	epic = vmath.vector4(0.85, 0.4, 1, 1),
+}
+
+-- Items flying out of broken walls: a filled core in the item's colour, a
+-- pulsing ring in its rarity's colour, and its name. They fade in their last
+-- second.
+local function draw_items(self)
+	for _, it in ipairs(self.items.list) do
+		local fade = math.min(1, (pickups.LIFE - it.age) / 1)
+		local c = item_color(it.def)
+		local rc = RARITY[it.def.rarity] or WHITE
+		local pulse = 0.5 + 0.5 * math.sin(self.time * 10 + it.x)
+		local r = 12 + 2 * pulse
+		local ring = vmath.vector4(rc.x, rc.y, rc.z, fade)
+		for k = 0, (it.def.rarity == "epic" and 3 or 1) do circle(it.x, it.y, r + k, ring) end
+		local core = vmath.vector4(c.x, c.y, c.z, 0.7 * fade)
+		for y = -7, 7, 1.5 do
+			local w = math.sqrt(math.max(0, 49 - y * y))
+			ui_line(it.x - w, it.y + y, it.x + w, it.y + y, core)
+		end
+		local label, warn = pickups.preview(self.state, it.def)
+		-- An item that would replace the ball's material reads in warning red.
+		local lc = warn and vmath.vector4(1, 0.25, 0.2, fade) or vmath.vector4(c.x, c.y, c.z, fade)
+		text(label, it.x - 4 * #label, it.y - r - 6, lc)
+	end
+end
+
+-- The ball's stacks: one orbiting pip per stack, a band across the ball per
+-- stack past the first, and the material and count beside it. At five
+-- stacks the ball goes super: a burning aura of its material, sparks, and
+-- its super name.
+local function draw_stacks(self, s, cx, by, size)
+	local b = s.ball
+	local stacks = b.stacks or 1
+	local mat = COL.MATERIAL[b.name]
+	if not mat or b.name == "rubber" then return end
+	local super = growth.is_super(s)
+	for k = 1, stacks do
+		local a = self.time * (super and 6 or 3) + k * 2 * math.pi / stacks
+		local px, py = cx + (size + 9) * math.cos(a), by + (size + 9) * math.sin(a)
+		circle(px, py, 2.5, mat)
+		circle(px, py, 1.2, WHITE)
+	end
+	for k = 2, stacks do
+		local off = (k - 1) / stacks * 2 - 1
+		line(cx - size * 0.8 * math.sqrt(1 - off * off), by + off * size * 0.7,
+			cx + size * 0.8 * math.sqrt(1 - off * off), by + off * size * 0.7, WHITE)
+	end
+	if super then
+		local pulse = 0.5 + 0.5 * math.sin(self.time * 12)
+		for k = 0, 2 do
+			circle(cx, by, size + 14 + k * 3 + 4 * pulse, vmath.vector4(mat.x, mat.y, mat.z, 0.6 - k * 0.18))
+		end
+		fx.sparks(self.fx, cx, by, 2, mat, 60, 220, nil, nil, 0.4, 0)
+		K.wtext(growth.SUPER[b.name].label, cx + size + 18, by + 22, vmath.vector4(mat.x, mat.y, mat.z, 0.7 + 0.3 * pulse))
+	elseif stacks > 1 then
+		K.wtext(string.format("%s LV %d", b.name:upper(), stacks), cx + size + 18, by + 22, mat)
+	end
+end
+
+-- Takes the item under screen point (x, y), if any, and gives it to the
+-- ball. Returns true when an item was taken.
+local function take_item(self, x, y)
+	local it = pickups.take(self.items, x, y)
+	if not it then return false end
+	self.items_taken = self.items_taken + 1
+	local c = item_color(it.def)
+	fx.ring(self.fx, it.x, it.y, 6, 70, c, 0.4, 3)
+	fx.sparks(self.fx, it.x, it.y, 30, c, 100, 400, nil, nil, 0.5, 0.2)
+	local before = self.state.ball
+	local what = pickups.apply(self.state, it, self)
+	local b = self.state.ball
+	if what == "become" and before.name ~= "rubber" then
+		self.banner = string.format("%s BALL LV %d REPLACED BY %s BALL", before.name:upper(), before.stacks or 1, b.name:upper())
+	elseif what == "stack" and growth.is_super(self.state) then
+		self.banner = growth.SUPER[b.name].label .. " BALL!"
+		self.slowmo, self.slowmo_total = 1.2, 1.2
+		self.slowmo_scale, self.slowmo_blur = 0.2, 0
+		self.trauma = 1
+		fx.ring(self.fx, it.x, it.y, 10, 260, COL.MATERIAL[b.name] or WHITE, 0.7, 4)
+	elseif what == "stack" then
+		self.banner = string.format("%s BALL LV %d!", b.name:upper(), b.stacks)
+	elseif what == "become" then
+		self.banner = b.name:upper() .. " BALL!"
+	else
+		self.banner = it.def.label .. "!"
+	end
+	self.banner_age = 0
+	self.challenge_flash = 1
+	sfx.play(self.sfx, "pickup_" .. (it.def.rarity or "common"))
+	return true
+end
+
+-- True when material `name` has its own break sounds.
+local BREAK_SOUNDS = {
+	paper = true, card = true, glass = true, wood = true, brick = true, steel = true,
+	concrete = true, stone = true, titanium = true, obsidian = true, diamond = true,
+}
+local function sfx_break_exists(name) return BREAK_SOUNDS[name] == true end
+
+-- Break sound family of a type that borrows another's.
+local BREAK_SOUND = { crate = "wood" }
+
+-- Seconds after a clear before a press starts the next level.
+local NEXT_DELAY = 1.5
+
+local function restart(self) end -- defined below
+
+-- The player's records live in the save file, kept across plays (in the
+-- browser, in its local storage).
+K.RECORDS_FILE = sys.get_save_file("gravity_shift", "records")
+
+function K.save_records(self)
+	sys.save(K.RECORDS_FILE, K.records.save(self.records))
+end
+
+-- After a clear: the next level, carrying the ball's power as it was at the
+-- exit. The levels never end.
+local function next_level(self)
+	self.level_carry = self.run.exit
+	self.level = self.run.next_level or self.level + 1
+	restart(self)
+end
+
+restart = function(self)
+	-- The ball keeps its material and stacks for good; the walls are fitted to it.
+	self.run = run.new(self.level, math.random, self.level_carry, self.ball_keep)
+	self.state = self.run.state
+	K.FLIP = self.level < 0
+	self.new_best = nil -- what this level's clear beat, for the clear screen
+	if K.records.reach(self.records, self.level) then K.save_records(self) end
+	self.trauma = 0
+	view.set_spacing(view.SPACING_MAX)
+	self.sfx = sfx.new(function(id, props) sound.play(id, props) end)
+	self.body = squash.new()
+	self.heat = heat.new()
+	self.challenge = challenge.new()
+	self.items = pickups.new()
+	self.items_taken = 0
+	self.slow_store = 0  -- seconds of slow motion the player has stored
+	self.slow_held = false
+	self.challenge_flash = 0
+	self.body_dir = 1 -- which way the ball last moved, for drawing its stretch
+	self.flash = 0
+	self.clang = 0
+	self.debris = debris.new()
+	self.fx = fx.new()
+	self.path = {}
+	self.slowmo_blur = 1
+	self.focus = 0         -- seconds of a big break's slow motion still promised
+	self.focus_total = 0
+	self.focus_age = 0     -- seconds since the slow motion began
+	self.focus_cam = 0     -- the height the camera holds on
+	self.focus_end = 0     -- the height past which the slow motion may end
+	self.focus_hits = 0    -- the ball's bounces when it began
+	self.release = 0       -- seconds left of the swing back to the ball
+	self.last_cam = nil
+	self.slowmo_scale = K.SLOWMO_SCALE
+	self.pending = nil
+	self.trail = {}
+	self.shift_glow = 0
+	self.arrow_phase = 0
+	self.time = 0
+	self.shifts = 0
+	self.cue_flash = 0
+	self.grade = nil
+	self.grade_age = K.GRADE_LIFE
+	self.clear_time = nil
+	self.clear_wait = 0
+	self.chain_show = 0       -- the chain length shown, kept a moment after it ends
+	self.chain_show_age = 0
+	self.best_before = 0      -- the best chain when the running chain began
+	self.sim_time = 0         -- seconds of simulated time, the clock of the lines per second reading
+	self.rate = hud.rate_new(K.RATE_WINDOW)
+	self.pop = nil            -- the score pop after a chain: { text, age }
+	self.banner = string.format("LEVEL %d: %s", self.level, levels.get(self.level).name)
+	self.floor_bend = 0
+	self.floor_bend_age = 0
+	self.gravity_pop = 0
+	self.gravity_pop_sign = 1
+	self.banner_age = 0
+	self.hitstop = 0
+	self.slowmo = 0
+	self.slowmo_total = 0
+	self.ghosts = {}
+	self.hint = nil
+	self.hint_age = 0
+	self.hint_out = nil
+	self.hint_seen = {}
+	self.lead = 0
+	self.nudge = 0
+	self.meter_max = view.METER_MAX
+	self.meter_grow = 0
+	self.edge_flash = 0
+	self.core_flash = 0
+	self.milestone = 1
+	-- A level reached with the ball's power starts with the ball's entry.
+	self.entry = nil
+	-- A fresh start shows the person who throws the ball holding it.
+	self.intro = not self.level_carry
+	if self.level_carry then
+		self.entry = entry.new()
+		sfx.play(self.sfx, "incoming")
+	end
+	log("run start")
+end
+
+function init(self)
+	msg.post(".", "acquire_input_focus")
+	-- Every launch of the game starts with the plain rubber ball.
+	self.ball_keep = nil
+	self.level = 1
+	self.level_carry = nil -- the ball's power when the current level began
+	self.slow_used = false -- whether stored slow motion has been spent yet
+	self.records = K.records.load(sys.load(K.RECORDS_FILE))
+	restart(self)
+end
+
+-- The bottom-left block, drawn with the #hud label and a few debug texts. While
+-- pumping it reads the best chain over a smaller, dimmer score. During a smash
+-- the running chain takes the top at a size that grows with it, over a bar
+-- toward the best chain and the lines broken per second. A finished chain
+-- holds for K.CHAIN_HOLD seconds and then shrinks back, and the score pops.
+local function draw_stats(self, dt)
+	local x, top = UI.STATS_X, UI.STATS_TOP
+	local r = self.run
+	local running = r.chain > 0
+	local held = not running and self.chain_show_age < K.CHAIN_HOLD
+	if self.chain_show >= K.SMASH_MIN and (running or held) then
+		local chain = running and r.chain or self.chain_show
+		local label = hud.chain_label(chain)
+		local scale = math.min(hud.chain_scale(chain), (UI.STATS_RIGHT - x) / (K.GLYPH_WIDTH * #label))
+		scale = math.max(1, scale)
+		if held then
+			local k = (self.chain_show_age - (K.CHAIN_HOLD - K.CHAIN_SHRINK)) / K.CHAIN_SHRINK
+			if k > 0 then scale = scale + (1 - scale) * math.min(1, k) end
+		else
+			self.pop = nil
+		end
+		go.set("#hud", "text", label)
+		go.set("#hud", "scale", vmath.vector3(scale, scale, 1))
+		local best = self.best_before
+		local fraction, beaten = hud.best_bar(chain, best)
+		beaten = beaten and best > 0
+		local bar_y = top - K.LABEL_LINE * scale - 14
+		local line_y = bar_y - 16
+		if best > 0 then
+			local bw = UI.STATS_BAR
+			fill(x - 1, bar_y - 1, x + bw + 1, bar_y + 6, BLACK)
+			fill(x, bar_y, x + bw * fraction, bar_y + 5, beaten and READY or BALL)
+			ui_line(x + bw, bar_y - 4, x + bw, bar_y + 10, WHITE)
+			if beaten then
+				local pulse = 0.6 + 0.4 * math.sin(self.time * 14)
+				text("NEW BEST", x + bw - K.GLYPH_WIDTH * 8, line_y, vmath.vector4(READY.x, READY.y, READY.z, pulse))
+			else
+				local best_text = "BEST " .. hud.compact(best)
+				text(best_text, x + bw - K.GLYPH_WIDTH * #best_text, line_y, vmath.vector4(1, 1, 1, 0.6))
+			end
+		end
+		if running then
+			text(hud.compact(hud.rate(self.rate, self.sim_time)) .. " lines/s", x, line_y, WHITE)
+		end
+		return
+	end
+	go.set("#hud", "text", "BEST CHAIN " .. hud.compact(r.best_chain))
+	go.set("#hud", "scale", vmath.vector3(1, 1, 1))
+	local score_y = top - K.LABEL_LINE - 10
+	local score_text = "score " .. hud.compact(r.score)
+	text(score_text, x, score_y, vmath.vector4(1, 1, 1, 0.55))
+	-- The player's records, under the score.
+	local rec = self.records
+	local dim = vmath.vector4(1, 1, 1, 0.4)
+	text("level best " .. hud.compact(K.records.best_score(rec, self.level)) .. "   best chain ever " .. hud.compact(rec.best_chain), x, score_y - 16, dim)
+	text("highest level " .. rec.highest .. (rec.deepest < 0 and ("   deepest " .. rec.deepest) or ""), x, score_y - 32, dim)
+	local pop = self.pop
+	if pop then
+		pop.age = pop.age + dt
+		if pop.age >= K.POP_LIFE or pop.text == "" then
+			self.pop = nil
+		else
+			local k = pop.age / K.POP_LIFE
+			text(pop.text, x + K.GLYPH_WIDTH * #score_text + 12, score_y + 12 * (1 - (1 - k) ^ 2), vmath.vector4(READY.x, READY.y, READY.z, 1 - k))
+		end
+	end
+end
+
+local update_frame
+
+function update(self, dt)
+	local t0 = socket.gettime()
+	update_frame(self, dt)
+	local ms = (socket.gettime() - t0) * 1000
+	PERF.frames, PERF.ms, PERF.since = PERF.frames + 1, PERF.ms + ms, PERF.since + dt
+	PERF.worst = math.max(PERF.worst, ms)
+	if PERF.since >= PERF_EVERY then
+		log(string.format("perf: %.0f fps, %.0f lines/frame, update %.2f ms avg %.2f ms worst",
+			PERF.frames / PERF.since, PERF.lines / PERF.frames, PERF.ms / PERF.frames, PERF.worst))
+		PERF.lines, PERF.frames, PERF.ms, PERF.since, PERF.worst = 0, 0, 0, 0, 0
+	end
+end
+
+-- Records the ball's material and stacks whenever they change, and saves them.
+local function remember_ball(self)
+	local snap = keep.snapshot(self.run.state)
+	if snap and not keep.same(snap, self.ball_keep) then
+		self.ball_keep = snap
+	end
+end
+
+update_frame = function(self, dt)
+	remember_ball(self)
+	dt = dt * K.GAME_SPEED
+	sfx.frame(self.sfx, self.time)
+	local s = self.state
+	local hits_before = s.hits
+	local event_before = s.last_event
+	local velocity_before = s.velocity
+	-- Hit stop freezes the world for a moment; slow motion runs it slower.
+	local sim_dt = dt
+	local fx_dt = nil
+	if self.focus_age > 0 or self.focus > 0 then
+		-- A big break in super slow motion: the ball keeps going through the
+		-- structure at a few lines per second, breaking it line by line,
+		-- while the pieces fly at a slowed but visible pace. It ends once the
+		-- promised time is up and the ball is past the block, or the ball
+		-- bounces back, or it has gone on too long.
+		self.focus = self.focus - dt
+		self.focus_age = self.focus_age + dt
+		local speed = math.max(1, math.abs(s.velocity))
+		sim_dt = dt * math.min(0.25, K.FOCUS_LINES / speed)
+		fx_dt = dt * breakfx.FOCUS_FX_SCALE
+		local past = s.velocity > 0 and s.height >= self.focus_end
+		local bounced = s.hits ~= self.focus_hits or s.velocity <= 0
+		if bounced and self.focus > 0.35 then self.focus = 0.35 end
+		if (self.focus <= 0 and (past or bounced)) or self.focus_age >= K.FOCUS_LONGEST then
+			self.focus, self.focus_age = 0, 0
+			self.release = K.FOCUS_RELEASE
+		end
+	elseif self.slow_held and self.slow_store > 0 then
+		-- The player spends stored slow motion while holding the key.
+		self.slow_store = math.max(0, self.slow_store - dt)
+		self.slow_used = true
+		sim_dt = dt * K.SLOW_SCALE
+	elseif self.hitstop > 0 then
+		self.hitstop = self.hitstop - dt
+		sim_dt = 0
+	elseif self.slowmo > 0 then
+		self.slowmo = self.slowmo - dt
+		sim_dt = dt * self.slowmo_scale
+	end
+	local entry_events = {}
+	if self.entry then
+		if entry.holding(self.entry) then sim_dt = 0 end
+		entry_events = entry.update(self.entry, dt)
+		self.trauma = math.max(self.trauma, 0.75 * entry.rumble(self.entry))
+		if entry_events.burst then
+			-- The ball explodes up through the new floor.
+			sfx.play(self.sfx, "boom", { gain = 1 })
+			self.trauma = 1
+			self.flash = 1
+			self.slowmo, self.slowmo_total = 0.5, 0.5
+			self.slowmo_scale, self.slowmo_blur = 0.3, 0
+		end
+		if entry_events.landed then
+			sfx.play(self.sfx, "thud")
+			self.trauma = math.min(1, self.trauma + 0.45)
+		end
+		if entry_events.done then self.entry_done = true end
+	end
+	local stepped = self.state
+	self.gravity_seen = stepped.gravity
+	local chain_before, best_prev = self.run.chain, self.run.best_chain
+	local events = run.step(self.run, sim_dt)
+	local broken_now = events.broken
+	self.sim_time = self.sim_time + sim_dt
+	if events.broken > 0 then
+		if chain_before == 0 then self.best_before = best_prev end
+		hud.rate_add(self.rate, self.sim_time, events.broken)
+	end
+	if not self.clear_time then self.time = self.time + dt end
+	if events.tunnel_changed then
+		-- The ball shoots into a fresh tunnel at the speed it left with.
+		self.state = self.run.state
+		s = self.state
+		self.banner = levels.get(self.level).tunnels[self.run.tunnel].name
+		self.banner_age = 0
+		self.path = {}
+		self.milestone = 1
+		-- The ball enters the new tunnel by exploding up through its floor.
+		self.entry = entry.new()
+		entry_events = {}
+		sfx.play(self.sfx, "incoming")
+		log("tunnel " .. self.run.tunnel)
+	end
+	if events.spring_charged then
+		-- A spring broke: the floor turns elastic.
+		self.banner = elastic_text(s.spring)
+		self.banner_age = 0
+		self.edge_flash = 1
+		self.trauma = math.min(1, self.trauma + 0.3)
+	end
+	if events.spring_used then
+		-- The elastic floor bends and throws the ball back harder.
+		self.floor_bend, self.floor_bend_age = 1, 0
+		self.pending_launch = true
+		sfx.play(self.sfx, "launch", { speed = s.velocity })
+		self.slowmo, self.slowmo_total = K.LAUNCH_SLOWMO, K.LAUNCH_SLOWMO
+		self.slowmo_scale, self.slowmo_blur = 0.15, 0
+		self.trauma = math.min(1, self.trauma + 0.5)
+		self.flash = 1
+		self.grade = { text = "LAUNCH!", color = SPRING_FLOOR }
+		self.grade_age = 0
+	end
+	if events.gravity_up then
+		-- A gravity core broke: a big moment, and gravity is stronger for good.
+		self.banner = string.format("STRONGER GRAVITY: %.3gx", s.gravity / s.base_gravity)
+		self.banner_age = 0
+		self.slowmo = K.SLOWMO_TIME
+		self.slowmo_total = K.SLOWMO_TIME
+		self.trauma = 1
+		self.core_flash = 1
+		self.edge_flash = 1
+		self.slowmo_scale, self.slowmo_blur = K.SLOWMO_SCALE, 0.6
+		sfx.play(self.sfx, "boom", { gain = 0.9 })
+		log(string.format("gravity x%.2f", s.gravity / s.base_gravity))
+	end
+	if events.done and not self.clear_time then
+		self.clear_time = self.time
+		self.trauma = 1
+		self.slowmo = K.SLOWMO_TIME * 2
+		self.slowmo_total = K.SLOWMO_TIME * 2
+		self.slowmo_scale, self.slowmo_blur = K.SLOWMO_SCALE, 1
+		log(string.format("level clear time=%.1f shifts=%d score=%.0f", self.time, self.shifts, self.run.score))
+		local rec = self.records
+		local chain_before = rec.best_chain
+		local best_score = K.records.finish(rec, self.level, self.run.score, self.run.best_chain)
+		local next_n = self.run.next_level or self.level + 1
+		local beat = {}
+		if best_score then beat[#beat + 1] = "NEW BEST SCORE" end
+		if rec.best_chain > chain_before then beat[#beat + 1] = "NEW BEST CHAIN" end
+		if next_n > rec.highest then beat[#beat + 1] = "NEW HIGHEST LEVEL" end
+		if next_n < rec.deepest then beat[#beat + 1] = "NEW DEEPEST LEVEL" end
+		self.new_best = #beat > 0 and table.concat(beat, "  ") or nil
+		K.save_records(self)
+	end
+	if self.run.chain > 0 then
+		self.chain_show, self.chain_show_age = self.run.chain, 0
+		local next_mark = K.CHAIN_MILESTONES[self.milestone]
+		if next_mark and self.run.chain >= next_mark then
+			-- A big chain milestone gets its own beat.
+			self.milestone = self.milestone + 1
+			self.trauma = math.min(1, self.trauma + 0.12)
+			self.cue_flash = 1
+		end
+	else
+		self.chain_show_age = self.chain_show_age + dt
+	end
+	if events.chain_ended and events.chain_ended >= K.SMASH_MIN then
+		-- The chain block holds the finished chain a moment, and the score pops.
+		self.chain_show, self.chain_show_age = events.chain_ended, 0
+		self.pop = { text = hud.score_pop(run.chain_points(0, events.chain_ended)), age = 0 }
+	end
+	if events.chain_ended and events.chain_ended >= 10 then
+		log("chain " .. events.chain_ended)
+	end
+	self.banner_age = self.banner_age + dt
+
+	if s.hits ~= hits_before then
+		-- Hit a line too strong to break: it rings and throws the ball back.
+		self.clang = 1
+		squash.impact(self.body, velocity_before)
+		local wall = growth.line_type(s, s.broken + 1)
+		if wall then
+			sfx.play(self.sfx, HIT_SOUND[wall.name] or ("hit_" .. wall.name), { speed = velocity_before, pitch = 1 / math.sqrt(math.max(0.25, s.radius / 0.5)) })
+		end
+		self.trauma = math.min(1, self.trauma + 0.15)
+		log(string.format("contact wall %.2f m %.1f km/h", s.height, math.abs(velocity_before) * 3.6))
+	end
+	if (s.last_event == "floor" or s.last_event == "spring") and (event_before ~= "floor" or velocity_before < 0) and s.velocity > 0 then
+		log(string.format("contact floor %.1f km/h", math.abs(s.velocity) * 3.6))
+		if s.last_event == "spring" then
+			-- The elastic floor bends and takes the hit; the ball is flung.
+			squash.launch(self.body, s.velocity)
+		else
+			squash.impact(self.body, s.velocity)
+			sfx.play(self.sfx, "floor", { speed = s.velocity, pitch = 1 / math.sqrt(math.max(0.25, s.radius / 0.5)) })
+		end
+	end
+	if broken_now > 0 then
+		-- What broke this frame: the walls one by one, the paper as a count.
+		local walls, forces, paper = {}, {}, 0
+		local last = stepped.broken
+		for i = math.max(last - broken_now + 1, last - 5000), last do
+			local lt = growth.line_type(stepped, i)
+			if lt.name == "paper" then
+				paper = paper + 1
+			else
+				if #walls < 16 then walls[#walls + 1] = { i = i, name = lt.name } end
+				forces[#forces + 1] = lt.force
+			end
+		end
+		local hit = breakfx.impact(forces, paper)
+		self.trauma = math.min(1, self.trauma + hit.shake)
+		if self.focus_age == 0 and self.focus <= 0 then self.hitstop = math.max(self.hitstop, hit.hitstop) end
+		local in_focus = self.focus_age > 0 or self.focus > 0
+		if (hit.focus > 0 or in_focus) and #walls > 0 then
+			-- A big break: super slow motion until the ball is past the rest of
+			-- the block. A break during it extends it.
+			local last = walls[#walls].i
+			local _, block_end = growth.block_at(stepped, last)
+			local lt = growth.line_type(stepped, last)
+			if growth.line_type(stepped, last + 1) ~= lt then block_end = last end
+			self.focus_end = math.max(self.focus_end, stepped.gap + block_end + K.FOCUS_PAST)
+			if not in_focus then
+				self.focus, self.focus_total = hit.focus, hit.focus
+				self.focus_age = 1e-6
+				self.focus_cam = stepped.gap + walls[1].i
+				self.focus_end = stepped.gap + block_end + K.FOCUS_PAST
+				self.focus_hits = stepped.hits
+				self.slowmo = 0
+			end
+		end
+		if #walls > 0 then
+			self.flash = 1
+			squash.impact(self.body, math.abs(stepped.velocity) * math.min(1, 0.15 * forces[1]))
+			if stepped.gravity < (self.gravity_seen or stepped.gravity) then
+				self.gravity_pop, self.gravity_pop_sign = 1, -1
+			end
+			local played = {}
+			for _, w in ipairs(walls) do
+				if not played[w.name] and growth.TYPE_BY_NAME[w.name] and sfx_break_exists(BREAK_SOUND[w.name] or w.name) then
+					played[w.name] = true
+					sfx.play(self.sfx, "break_" .. (BREAK_SOUND[w.name] or w.name), { speed = stepped.velocity })
+				end
+			end
+			if hit.fireworks > 0 then sfx.play(self.sfx, "boom", { gain = 0.7 }) end
+		end
+		local strongest, strongest_name = 0, nil
+		for _, w in ipairs(walls) do
+			local f = growth.TYPE_BY_NAME[w.name].force
+			if f > strongest then strongest, strongest_name = f, w.name end
+		end
+		if paper > 0 then
+			sfx.play(self.sfx, "rip", { gain = math.min(0.8, 0.25 + 0.08 * math.log(paper + 1)), pitch = 0.9 + 0.2 * math.random() })
+		end
+		self.pending = { walls = walls, paper = paper, fireworks = hit.fireworks, state = stepped,
+			items = #walls > 0, strongest = strongest, strongest_name = strongest_name, wall_count = #forces }
+	end
+
+	self.trauma = math.max(0, self.trauma - K.SHAKE_DECAY * dt)
+	squash.update(self.body, sim_dt, s.velocity)
+	-- The ball heats flying fast through air and is quenched in water.
+	local zone = growth.zone_at(s, s.height, s.velocity >= 0 and 1 or -1)
+	local here = zone and (zone.real or zone.medium) or s.medium
+	local steam, ignited = heat.update(self.heat, sim_dt, s.velocity, here, s.radius, zone, heat.emissivity(s.ball.name))
+	self.steam = steam or self.steam
+	if ignited then
+		-- The burning ball sets the oil alight.
+		self.banner = "THE OIL CATCHES FIRE!"
+		self.banner_age = 0
+		self.trauma = math.min(1, self.trauma + 0.5)
+		sfx.play(self.sfx, "boom", { gain = 0.6 })
+		sfx.play(self.sfx, "fire")
+	end
+	local in_water = here >= growth.LIQUID
+	if self.in_water ~= nil and in_water ~= self.in_water then self.splash = true end
+	self.in_water = in_water
+	if self.pushed_state ~= s then self.pushed_state, self.pushed_seen = s, s.pushed_back or 0 end
+	if (s.pushed_back or 0) > self.pushed_seen then
+		-- A liquid turned the ball back: say so.
+		self.pushed_seen = s.pushed_back
+		local name = zone and MEDIUM_LOOK[zone.kind] and MEDIUM_LOOK[zone.kind].label or "LIQUID"
+		self.banner = name .. " PUSHES THE BALL BACK, weaker each try"
+		self.banner_age = 0
+		self.trauma = math.min(1, self.trauma + 0.2)
+		self.splash = true
+	end
+	local glow = heat.glow(self.heat)
+	local hr, hg, hb = heat.color(self.heat.t)
+	local hot = vmath.vector4(hr, hg, hb, 1)
+	if s.velocity ~= 0 then self.body_dir = s.velocity > 0 and 1 or -1 end
+	self.flash = math.max(0, self.flash - K.FLASH_DECAY * dt)
+	self.clang = math.max(0, self.clang - K.FLASH_DECAY * dt)
+	self.shift_glow = math.max(0, self.shift_glow - K.SHIFT_GLOW_DECAY * dt)
+	self.cue_flash = math.max(0, self.cue_flash - 4 * dt)
+	self.edge_flash = math.max(0, self.edge_flash - K.EDGE_FLASH_DECAY * dt)
+	self.core_flash = math.max(0, self.core_flash - 2 * dt)
+	self.meter_grow = math.max(0, self.meter_grow - dt)
+	self.floor_bend = math.max(0, self.floor_bend - 2.5 * dt)
+	self.floor_bend_age = self.floor_bend_age + dt
+	self.gravity_pop = math.max(0, self.gravity_pop - 2 * dt)
+	self.challenge_flash = math.max(0, self.challenge_flash - 1.5 * dt)
+	self.grade_age = self.grade_age + dt
+	local value_now = growth.shift_value(s)
+	if value_now > 0.95 and (self.value_before or 0) <= 0 then self.cue_flash = 1 end
+	self.value_before = value_now
+	self.arrow_phase = (self.arrow_phase + dt * K.ARROW_SPEED * s.gravity_dir) % K.ARROW_SPACING
+	self.nudge = self.nudge * math.max(0, 1 - 12 * dt)
+	self.lead = self.lead + (view.lead(s.velocity) - self.lead) * math.min(1, K.LEAD_RATE * dt)
+
+	-- Slow motion look: 1 through the slow motion, easing in over its first
+	-- tenth of a second and out over its last fifth.
+	local bullet = 0
+	if self.focus_age > 0 then
+		bullet = math.min(1, self.focus_age / 0.1)
+		self.slowmo_blur = 0
+	elseif self.slow_held and self.slow_store > 0 then
+		bullet = 0.6
+		self.slowmo_blur = 0.3
+	elseif self.slowmo > 0 then
+		local elapsed = self.slowmo_total - self.slowmo
+		bullet = math.max(0, math.min(1, elapsed / 0.1, self.slowmo / 0.2))
+	end
+	msg.post("@render:", "postfx", { blur = bullet * self.slowmo_blur })
+
+	-- Zoom: out as the ball speeds up, and out far enough while it pumps to
+	-- see the floor and the next line together; close up for a big break's
+	-- slow motion and an entry. It eases in log space so it never jumps.
+	local pumping = s.contact ~= nil and s.contact.age < K.PUMP_MEMORY and not growth.cleared(s)
+	local span = growth.first_unbroken(s)
+	local target = view.zoom_target(math.abs(s.velocity), span, pumping)
+	if self.focus_age > 0 or self.entry then target = view.SPACING_MAX end
+	local z = view.SPACING * math.exp((math.log(target) - math.log(view.SPACING)) * math.min(1, K.ZOOM_RATE * dt))
+	view.set_spacing(z)
+	ZOOM = view.SPACING / view.SPACING_MAX
+	BALL_R = math.max(K.BALL_R_MIN, s.radius * view.SPACING)
+
+	local cam = view.camera(s.height, self.lead)
+	if pumping and not self.entry then cam = view.pump_camera(cam, span) end
+	if self.entry then
+		-- The floor low on screen, with room below it for the glow.
+		local floor_cam = (view.CENTER_Y - K.ENTRY_FLOOR_Y) / view.SPACING
+		cam = floor_cam + (cam - floor_cam) * entry.camera_blend(self.entry)
+	end
+	if self.focus_age > 0 then
+		cam = math.max(self.focus_cam, s.height)
+		self.focus_cam = cam
+	elseif self.release > 0 then
+		self.release = math.max(0, self.release - dt)
+		local k = 1 - self.release / K.FOCUS_RELEASE
+		cam = self.focus_cam + (cam - self.focus_cam) * (1 - (1 - k) ^ 3)
+	end
+	-- Particles move with the world as the camera moves.
+	if self.last_cam then
+		local dy = (self.last_cam - cam) * view.SPACING
+		if math.abs(dy) < 4000 then
+			fx.shift(self.fx, dy)
+			for _, p in ipairs(self.debris.pieces) do p.y = p.y + dy end
+		else
+			self.fx.list, self.debris.pieces = {}, {}
+		end
+	end
+	self.last_cam = cam
+	local shake = self.trauma * self.trauma * 12
+	local ox = (math.random() * 2 - 1) * shake
+	local oy = (math.random() * 2 - 1) * shake
+	local cx = view.CENTER_X + ox
+	local half_width = view.half_width()
+	local left, right = cx - half_width, cx + half_width
+
+	-- Gravity chevrons outside both walls, large and in the gravity colour,
+	-- drifting the way gravity pulls. They flare when gravity shifts.
+	local gc = s.gravity_dir * (K.FLIP and -1 or 1) > 0 and GRAVITY_UP or GRAVITY_DOWN
+	local chevron = vmath.vector4(gc.x, gc.y, gc.z, 0.75 + 0.25 * self.shift_glow)
+	local tip = 14 * s.gravity_dir
+	local half = 16 + 6 * self.shift_glow
+	for y = self.arrow_phase - K.ARROW_SPACING, view.HEIGHT + K.ARROW_SPACING, K.ARROW_SPACING do
+		for _, x in ipairs({ left - 70, right + 70 }) do
+			for k = 0, 2 do
+				local yk = y + k * s.gravity_dir
+				line(x - half, yk - tip, x, yk, chevron)
+				line(x, yk, x + half, yk - tip, chevron)
+			end
+		end
+	end
+
+	-- Tunnel walls, tinted the gravity colour, and the floor.
+	local wall = mix(WHITE, gc, 0.5)
+	for k = 0, 1 do
+		line(left - k, view.HEIGHT, left - k, 0, wall)
+		line(right + k, view.HEIGHT, right + k, 0, wall)
+	end
+	local floor_state, lift = "placed", 0
+	if self.entry then floor_state, lift = entry.floor(self.entry) end
+	if floor_state ~= "gone" then
+		draw_floor(self, s, cam, oy, left, right, cx, lift)
+		-- The person who threw the ball, at true size in the room: they stand
+		-- a step from the ball, reaching for it until it falls from their hand.
+		local fy = view.height_to_y(cam, 0) + oy + (lift or 0)
+		if fy > -40 and fy < view.HEIGHT then
+			local px = cx - K.PERSON_STEP * view.SPACING
+			local hx, hy
+			if self.intro and s.height > K.RELEASE_HEIGHT then
+				hx, hy = cx - s.radius * view.SPACING, view.height_to_y(cam, s.height) + oy
+			end
+			for _, sg in ipairs(figures.person(px, fy, view.SPACING, hx, hy, person_look or figures.look_for_level(self.level))) do
+				local c = sg[5]
+				line(sg[1], sg[2], sg[3], sg[4], c and vmath.vector4(c[1], c[2], c[3], 1) or PERSON)
+			end
+		end
+	end
+	local floor_y = view.height_to_y(cam, 0) + oy
+	if floor_state == "whole" then
+		-- Light leaking through cracks in the floor as the ball comes.
+		local k = entry.rumble(self.entry)
+		local glow = vmath.vector4(1, 0.8, 0.4, k)
+		for c = 1, math.floor(1 + 7 * k) do
+			local x = cx + ((c * 53) % 160) - 80
+			line(x, floor_y - 2, x + ((c % 2) * 2 - 1) * 10 * k, floor_y - 3 - 14 * k, glow)
+		end
+		for r = 1, 6 do line(left - 40, floor_y - 4 - r, right + 40, floor_y - 4 - r, vmath.vector4(1, 0.6, 0.3, 0.12 * k * (7 - r))) end
+		-- The ball's glow rising from below toward the floor.
+		local gy = floor_y - 20 - 220 * (1 - k)
+		local kk = math.sqrt(k)
+		for r = 3, 33, 3 do circle(cx, gy, r * (0.5 + k), vmath.vector4(1, 0.75, 0.35, 0.9 * kk * (1 - r / 36))) end
+		for z = 1, 8 do
+			line(cx - 4, gy - z * 18 * kk, cx + 4, gy - z * 18 * kk, vmath.vector4(1, 0.9, 0.6, 0.5 * kk * (1 - z / 9)))
+		end
+	end
+	if entry_events.burst then
+		-- The floor flies up in pieces, with fireworks.
+		breakfx.play(self.fx, "concrete", left - 40, right + 40, floor_y - 4, 6, 400, nil)
+		breakfx.play(self.fx, "steel", left - 40, right + 40, floor_y - 4, 4, 300, nil)
+		for k = 1, 5 do fx.firework(self.fx, cx + (k - 3) * 50, floor_y, { breakfx.RAINBOW[k], breakfx.COLORS.white }, 14, 0.45) end
+		fx.ring(self.fx, cx, floor_y, 10, 400, breakfx.COLORS.hot, 0.6, 4)
+	end
+	if entry_events.landed then
+		fx.sparks(self.fx, cx - 60, floor_y + 2, 20, breakfx.COLORS.dust, 40, 220, math.pi, 0.5, 0.8, -0.1)
+		fx.sparks(self.fx, cx + 60, floor_y + 2, 20, breakfx.COLORS.dust, 40, 220, 0, 0.5, 0.8, -0.1)
+	end
+	self.turn = draw_turn(s, cam, oy, left, right, gc)
+
+	-- Wall ticks at every line, broken or not, so motion always shows.
+	local ticks, major = view.tick_rows(cam, s.gap)
+	local minor = view.SPACING >= 3 -- zoomed far out, only every tenth line gets a tick
+	for i = 1, #ticks do
+		if minor or major[i] then
+			local y = ticks[i] + oy
+			local len = major[i] and 16 or 6
+			local c = major[i] and TICK_MAJOR or TICK
+			line(left - len, y, left, y, c)
+			line(right, y, right + len, y, c)
+		end
+	end
+
+	-- Unbroken lines, drawn by type. The next one rings red when the ball
+	-- bounces off it.
+	local rows = view.line_rows(cam, growth.first_unbroken(s))
+	-- Paper first, then walls on top, so no paper line cuts through a wall.
+	local walls = {}
+	local stride = math.max(1, math.floor(2.5 / view.SPACING))
+	for k = 1, #rows do
+		local y = rows[k] + oy
+		local i = view.line_at(cam, rows[k], s.gap)
+		local lt = growth.line_type(s, i)
+		if not lt then break end
+		local look = LOOK[lt.name]
+		local c = look.color
+		if k == 1 and self.clang > 0 then
+			c = vmath.vector4(c.x + (CLANG.x - c.x) * self.clang, c.y + (CLANG.y - c.y) * self.clang,
+				c.z + (CLANG.z - c.z) * self.clang, 1)
+		end
+		if look.detail then
+			-- A wall right on top of one of the same type joins it in one block
+			-- when the one below is thick enough to touch it; thin sheets a
+			-- metre apart are drawn each at its own thickness.
+			local prev = walls[#walls]
+			if prev and prev.name == lt.name and prev.last == i - 1 and (growth.line_thickness(s, i - 1) or 0) >= 1 then
+				prev.last = i
+				prev.rows = math.floor(y - prev.y) + wall_rows(look, s, i)
+			else
+				walls[#walls + 1] = { y = y, look = look, name = lt.name, color = c, first = i, last = i, rows = wall_rows(look, s, i) }
+			end
+		elseif k % stride == 1 or stride == 1 then
+			line(left, y, right, y, c)
+		end
+	end
+	for _, w in ipairs(walls) do
+		local y, look, c, rows = w.y, w.look, w.color, w.rows
+		local x1, x2 = left - look.out, right + look.out
+		-- A dark border sets the wall apart from the paper packed around it.
+		for r = -3, rows + 2 do line(x1 - 2, y + r, x2 + 2, y + r, BLACK) end
+		for r = 0, rows - 1 do line(x1, y + r, x2, y + r, c) end
+		if w.name == "core" then
+			-- A glowing band with chevrons pointing both ways.
+			local glow = 0.5 + 0.5 * math.sin(self.time * 8)
+			for r = -2, -1 do line(x1, y + r, x2, y + r, vmath.vector4(c.x, c.y, c.z, 0.4 * glow)) end
+			for r = rows, rows + 1 do line(x1, y + r, x2, y + r, vmath.vector4(c.x, c.y, c.z, 0.4 * glow)) end
+			for x = x1 + 8, x2 - 8, 16 do
+				line(x - 4, y + 2, x, y + 6, look.detail)
+				line(x, y + 6, x + 4, y + 2, look.detail)
+			end
+		elseif w.name == "crate" then
+			-- A gold-trimmed box with a cross brace: it always holds an item.
+			line(x1, y, x2, y + rows - 1, look.detail)
+			line(x1, y + rows - 1, x2, y, look.detail)
+			line(x1, y, x2, y, look.detail)
+			line(x1, y + rows - 1, x2, y + rows - 1, look.detail)
+		elseif w.name == "spring" then
+			for x = x1 + 6, x2 - 10, 12 do
+				line(x, y + 1, x + 6, y + rows - 2, look.detail)
+				line(x + 6, y + rows - 2, x + 12, y + 1, look.detail)
+			end
+		elseif w.name == "glass" then
+			line(x1, y + rows - 1, x2, y + rows - 1, WHITE)
+			for x = x1 + 10, x2 - 10, 30 do line(x, y + 1, x + 6, y + rows - 2, WHITE) end
+		elseif w.name == "brick" then
+			for r = 0, rows - 1, 4 do
+				line(x1, y + r, x2, y + r, look.detail)
+				local off = (r / 4) % 2 * 9
+				for x = x1 + off, x2, 18 do line(x, y + r, x, y + math.min(r + 4, rows - 1), look.detail) end
+			end
+		elseif w.name == "concrete" then
+			for x = x1 + 3, x2 - 3, 7 do
+				local r = 1 + (x * 13) % math.max(1, rows - 2)
+				line(x, y + r, x + 1, y + r, look.detail)
+			end
+		elseif w.name == "titanium" then
+			for r = 1, rows - 2, 3 do line(x1, y + r, x2, y + r, look.detail) end
+			line(x1, y + rows - 1, x2, y + rows - 1, WHITE)
+		elseif w.name == "stone" then
+			for x = x1 + 5, x2 - 5, 11 do
+				local r = 2 + (x * 7) % math.max(1, rows - 4)
+				line(x, y + r, x + 3, y + r, look.detail)
+				line(x + 5, y + rows - r, x + 7, y + rows - r, look.detail)
+			end
+		elseif w.name == "diamond" then
+			for x = x1, x2 - 12, 12 do
+				line(x, y, x + 12, y + rows - 1, look.detail)
+				line(x + 12, y, x, y + rows - 1, vmath.vector4(c.x, c.y, c.z, 0.6))
+			end
+		elseif w.name == "obsidian" then
+			local shine = (self.time * 120) % (x2 - x1 + 60) + x1 - 30
+			for r = 0, rows - 1 do line(shine + r, y + r, shine + r + 14, y + r, look.detail) end
+			line(x1, y + rows - 1, x2, y + rows - 1, look.detail)
+		elseif w.name == "card" then
+			for x = x1 + 4, x2 - 4, 9 do line(x, y + 1, x + 4, y + 2, look.detail) end
+		elseif w.name == "wood" then
+			for r = 1, rows - 2, 2 do
+				for x = x1 + 7 + r * 5, x2 - 12, 26 do line(x, y + r, x + 12, y + r, look.detail) end
+			end
+		else
+			line(x1, y + rows - 1, x2, y + rows - 1, WHITE)
+			for x = x1 + 6, x2 - 6, 18 do
+				line(x - 1, y + 3, x + 1, y + 3, look.detail)
+				line(x, y + 2, x, y + 4, look.detail)
+			end
+		end
+		-- Cracks on a wearing wall, one more for every hit it has taken.
+		local worn = s.wear[w.first]
+		if look.cracks and worn then
+			for k = 1, math.min(worn, 8) do
+				local x = x1 + ((k * 37) % math.floor(x2 - x1 - 12)) + 6
+				-- Each crack runs past the wall's edges so it shows on thin walls too.
+				local span = math.max(rows + 8, 20)
+				local top = y + rows / 2 + span / 2
+				local px, py = x, top
+				for z = 1, 5 do
+					local nx, ny = px + ((k + z) % 2 == 0 and 5 or -5), top - z * span / 5
+					line(px, py, nx, ny, look.cracks)
+					line(px + 1, py, nx + 1, ny, look.cracks)
+					px, py = nx, ny
+				end
+			end
+		end
+		local label = look.label
+		if w.last > w.first then label = label .. string.format(", %d layers", w.last - w.first + 1) end
+		if worn and look.cracks then label = label .. string.format(" (%d%% weaker)", math.floor(100 * (1 - (1 - growth.line_type(s, w.first).wear) ^ worn) + 0.5)) end
+		-- Cores label on the left, walls on the right, so a core beside a
+		-- wall never covers its label.
+		if w.name == "core" then
+			K.wtext(label, x1 - 8 - 8 * #label, y + rows + 4, c)
+		else
+			K.wtext(label, x2 + 8, y + rows + 4, c)
+		end
+	end
+
+	-- Zones of other mediums: a tinted body across the tunnel, its surfaces
+	-- rippling (slowly for thick honey, not at all for a gas), its name
+	-- beside it, and drifting specks (bubbles, droplets) inside.
+	for _, z in ipairs(s.zones or {}) do
+		local look = MEDIUM_LOOK[z.kind] or MEDIUM_LOOK.water
+		local y1, y2 = view.height_to_y(cam, z.from) + oy, view.height_to_y(cam, z.to) + oy
+		if y2 > -20 and y1 < view.HEIGHT + 20 then
+			local ya, yb = math.max(-20, y1), math.min(view.HEIGHT + 20, y2)
+			for y = ya, yb, 4 do line(left - 30, y, right + 30, y, look.fill) end
+			for _, ys in ipairs({ y1, y2 }) do
+				if ys > -20 and ys < view.HEIGHT + 20 then
+					local px, py
+					for x = left - 30, right + 30, 8 do
+						local wy = ys + look.wave * math.sin(x * 0.08 + self.time * look.speed)
+						if px then
+							line(px, py, x, wy, look.edge)
+							line(px, py + 1, x, wy + 1, look.edge)
+						end
+						px, py = x, wy
+					end
+				end
+			end
+			if (z.real or z.medium) >= growth.LIQUID then
+				-- Bubbles rising through the liquid, wobbling as they go: slow
+				-- in honey, quick in water. Each keeps its own size and lane.
+				for k = 1, K.BUBBLES do
+					local lane = left - 20 + (k * 37) % (right - left + 40)
+					local rise = (k * 53 + self.time * 40 * look.rise * (0.6 + (k % 5) * 0.2)) % math.max(1, yb - ya)
+					local by_ = ya + rise
+					local bx = lane + 3 * math.sin(self.time * 3 + k)
+					bubble(bx, by_, 1.5 + (k % 4) * ZOOM, look.edge)
+				end
+			else
+				for k = 1, 10 do
+					local fx_ = left - 20 + ((k * 37 + self.time * 20 * look.speed) % (right - left + 40))
+					local fy = ya + ((k * 53 + self.time * 30 * look.rise) % math.max(1, yb - ya))
+					line(fx_, fy, fx_ + 2, fy + 2, look.edge)
+				end
+			end
+			if z.burning then
+				-- Flames along the oil's surface and embers rising through it.
+				local top = y2
+				if top > -20 and top < view.HEIGHT + 20 then
+					for x = left - 30, right + 30, 6 do
+						local h = 8 + 10 * (0.5 + 0.5 * math.sin(x * 0.3 + self.time * 14))
+						line(x, top, x + 2, top + h, vmath.vector4(1, 0.55 + 0.3 * math.sin(x + self.time * 9), 0.1, 0.85))
+					end
+				end
+				if math.random() < 0.6 then
+					fx.sparks(self.fx, left + math.random() * (right - left), ya + math.random() * (yb - ya), 1,
+						vmath.vector4(1, 0.5, 0.1, 1), 20, 90, math.pi / 2, 0.6, 0.8, -0.1)
+				end
+			end
+			local ty = math.max(30, math.min(view.HEIGHT - 30, (math.max(ya, 0) + math.min(yb, view.HEIGHT)) / 2))
+			K.wtext(z.burning and "OIL ON FIRE" or look.label, right + 36, ty + 6, z.burning and vmath.vector4(1, 0.55, 0.15, 1) or look.edge)
+		end
+	end
+
+	-- Broken lines: a flash and pieces flying out of the tunnel.
+	local by = view.height_to_y(cam, s.height) + oy + self.nudge * K.NUDGE_PIXELS * s.gravity_dir
+	if self.pending then
+		local pend = self.pending
+		self.pending = nil
+		local rise = -s.velocity * view.SPACING * 0.2
+		local fy = view.height_to_y(cam, 0) + oy
+		local floor_on = fy > -20 and fy < view.HEIGHT and fy or nil
+		local first_y
+		for _, w in ipairs(pend.walls) do
+			local look = LOOK[w.name]
+			local y = view.height_to_y(cam, pend.state.gap + w.i) + oy
+			if y < -40 or y > view.HEIGHT + 40 then y = by + BALL_R end
+			first_y = first_y or y
+			breakfx.play(self.fx, w.name, left - (look.out or 0), right + (look.out or 0), y, wall_rows(look, pend.state, w.i), rise, floor_on)
+		end
+		if pend.items and first_y then
+			-- Items live on the screen, where the player clicks them: one dropped
+			-- from a world drawn upside down starts where the break shows.
+			pickups.drop(self.items, cx, K.FLIP and view.HEIGHT - first_y or first_y, pend.wall_count, pend.strongest_name)
+		end
+		if pend.paper > 0 then
+			debris.spawn(self.debris, pend.paper, by + BALL_R, left, right, 0)
+			breakfx.play(self.fx, "paper", left, right, by + BALL_R, 1, rise, floor_on)
+		end
+		for k = 1, pend.fireworks do
+			local colors = { breakfx.RAINBOW[(k - 1) % #breakfx.RAINBOW + 1], breakfx.RAINBOW[k % #breakfx.RAINBOW + 1] }
+			fx.firework(self.fx, cx + (k - (pend.fireworks + 1) / 2) * 60, by, colors, 16, 0.35 + 0.1 * k)
+		end
+	end
+	if self.pending_launch then
+		self.pending_launch = nil
+		local fy = view.height_to_y(cam, 0) + oy
+		fx.ring(self.fx, cx, fy, 8, 160, breakfx.COLORS.spring, 0.4, 3)
+		fx.sparks(self.fx, cx, fy, 30, breakfx.COLORS.spring, 200, 700, math.pi / 2, 0.6, 0.6, 0.5)
+	end
+	fx.update(self.fx, fx_dt or sim_dt)
+	-- Items fly in screen space at a pace the player can follow: slowed with
+	-- the world during slow motion, stopped by hit stop.
+	pickups.update(self.items, fx_dt or (sim_dt > 0 and dt or 0))
+	-- Items are drawn on the screen as they are, upright below the floor too.
+	local flip = K.FLIP
+	K.FLIP = false
+	draw_items(self)
+	K.FLIP = flip
+	fx.draw(self.fx, line)
+	debris.update(self.debris, fx_dt or sim_dt)
+	local paper = LOOK.paper.color
+	for _, seg in ipairs(debris.segments(self.debris)) do
+		line(seg[1], seg[2], seg[3], seg[4], vmath.vector4(paper.x, paper.y, paper.z, seg[5]))
+	end
+	if self.flash > 0 then
+		local c = vmath.vector4(1, 1, 1, self.flash)
+		for k = 0, 2 do line(left, by + BALL_R + 1 + k, right, by + BALL_R + 1 + k, c) end
+	end
+
+	-- Wind streaks: short lines rushing past the ball against its motion, at
+	-- its true speed on screen, more and brighter the faster it goes.
+	do
+		local px_speed = math.abs(s.velocity) * view.SPACING
+		local n = math.min(K.STREAKS_MAX, math.floor(px_speed / K.STREAK_EVERY))
+		self.streaks = self.streaks or {}
+		local move = -s.velocity * view.SPACING * sim_dt
+		for k = 1, n do
+			local st = self.streaks[k]
+			if not st then
+				st = { x = cx + (math.random() < 0.5 and -1 or 1) * (half_width * 0.3 + math.random() * half_width * 0.6),
+					y = math.random() * view.HEIGHT }
+				self.streaks[k] = st
+			end
+			st.y = st.y + move
+			if st.y < -60 or st.y > view.HEIGHT + 60 then
+				st.y = (move < 0) and (view.HEIGHT + 40 * math.random()) or (-40 * math.random())
+				st.x = cx + (math.random() < 0.5 and -1 or 1) * (half_width * 0.3 + math.random() * half_width * 0.6)
+			end
+			local len = math.min(120, 6 + math.abs(move) * 2)
+			local a = math.min(0.5, px_speed / 4000)
+			local d = s.velocity > 0 and -1 or 1
+			line(st.x, st.y, st.x, st.y + d * len, vmath.vector4(1, 1, 1, a))
+		end
+		for k = n + 1, #self.streaks do self.streaks[k] = nil end
+		-- A faint rumble that grows with speed.
+		self.trauma = math.max(self.trauma, math.min(K.SPEED_SHAKE_MAX, px_speed / K.SPEED_SHAKE_PX))
+	end
+
+	-- Trail: the ball's recent heights in the world, drawn as a ribbon that
+	-- tapers and fades from the ball's colour to the gravity colour. It is
+	-- kept only while the ball moves, so it stretches with speed.
+	local hidden = self.entry and entry.holding(self.entry)
+	if hidden then by = -1000 end
+	if sim_dt > 0 and not hidden then
+		table.insert(self.path, 1, s.height)
+		if #self.path > K.TRAIL_LENGTH then table.remove(self.path) end
+	end
+	if not hidden then
+		local n = #self.path
+		local prev = by
+		-- Every third point of the path, as five strands across its width.
+		local head = glow > 0 and mix(BALL, hot, math.min(1, glow * 1.5)) or BALL
+		for k = 4, n, 3 do
+			local y = view.height_to_y(cam, self.path[k]) + oy
+			local a, b = math.max(-60, math.min(view.HEIGHT + 60, prev)), math.max(-60, math.min(view.HEIGHT + 60, y))
+			if a ~= b then
+				local u = (k - 1) / n
+				local c = mix(head, vmath.vector4(gc.x, gc.y, gc.z, 1), u)
+				c.w = 0.85 * (1 - u)
+				local w = BALL_R * (1 - u) + 1
+				for j = -2, 2 do line(cx + j * w / 2.5, a, cx + j * w / 2.5, b, c) end
+			end
+			prev = y
+		end
+		-- Glow around the ball and marks on both tunnel walls at its height.
+		circle(cx, by, BALL_R + 5, vmath.vector4(BALL.x, BALL.y, BALL.z, 0.35))
+		circle(cx, by, BALL_R + 9, vmath.vector4(BALL.x, BALL.y, BALL.z, 0.15))
+		for k = 0, 2 do
+			line(left - 12 + k, by - 6 + k, left - 2, by, BALL)
+			line(left - 12 + k, by + 6 - k, left - 2, by, BALL)
+			line(right + 12 - k, by - 6 + k, right + 2, by, BALL)
+			line(right + 12 - k, by + 6 - k, right + 2, by, BALL)
+		end
+	end
+
+	-- Shift cue, on the ball itself. As a bounce nears, a ring closes in and
+	-- lands on the ball at the bounce: that is the moment to shift. After the
+	-- bounce, while a shift still adds speed, the ball turns green and pulses,
+	-- fading back to its own colour toward the middle of the gap; past the
+	-- middle it turns orange. A pressed shift shows how well it was timed.
+	local value = growth.shift_value(s)
+	local ball_color = BALL
+	if value > 0 then
+		local k = value
+		ball_color = vmath.vector4(BALL.x + (CUE.x - BALL.x) * k, BALL.y + (CUE.y - BALL.y) * k,
+			BALL.z + (CUE.z - BALL.z) * k, 1)
+		local pulse = 0.5 + 0.5 * math.sin(self.time * 30)
+		local c = vmath.vector4(CUE.x, CUE.y, CUE.z, value * (0.5 + 0.5 * pulse))
+		circle(cx, by, BALL_R + 3 + 3 * value * pulse, c)
+	elseif value < 0 then
+		ball_color = vmath.vector4(BALL.x + (LATE.x - BALL.x) * 0.6, BALL.y + (LATE.y - BALL.y) * 0.6,
+			BALL.z + (LATE.z - BALL.z) * 0.6, 1)
+	else
+		local t_hit = growth.time_to_hit(s)
+		if t_hit and t_hit < K.CUE_LEAD then
+			local k = t_hit / K.CUE_LEAD
+			local r = BALL_R + 2 + K.CUE_REACH * k * k
+			local c = vmath.vector4(CUE.x, CUE.y, CUE.z, 1 - k)
+			circle(cx, by, r, c)
+			circle(cx, by, r + 2, c)
+		end
+	end
+	if self.cue_flash > 0 then
+		-- A burst ring when the bounce lands, while the timing is perfect.
+		local r = BALL_R + 4 + (1 - self.cue_flash) * 40
+		circle(cx, by, r, vmath.vector4(CUE.x, CUE.y, CUE.z, self.cue_flash))
+	end
+
+	-- Afterimages: in slow motion the ball leaves fading copies of itself.
+	if bullet > 0 then
+		table.insert(self.ghosts, 1, by)
+		if #self.ghosts > K.GHOSTS * 3 then table.remove(self.ghosts) end
+		for g = 3, #self.ghosts, 3 do
+			local a = bullet * 0.5 * (1 - g / (K.GHOSTS * 3 + 1))
+			circle(cx, self.ghosts[g], BALL_R, vmath.vector4(BALL.x, BALL.y, BALL.z, a))
+		end
+	else
+		self.ghosts = {}
+	end
+
+	-- Ball, squashed flat for a moment after each bounce.
+	if hidden then by = -1000 end
+	-- The ball at its true size: its radius in metres at the view's pixels per metre.
+	local size = math.max(K.BALL_R_MIN, s.radius * view.SPACING)
+	local rx, ry = squash.radii(self.body, size)
+	local mat = COL.MATERIAL[s.ball.name]
+	if mat and ball_color == BALL then ball_color = mat end
+	if glow > 0 then
+		ball_color = mix(ball_color, hot, math.min(1, glow * 1.6))
+		-- Flames streaming off the back of the ball, more the hotter it is.
+		local back = s.velocity > 0 and -math.pi / 2 or math.pi / 2
+		fx.sparks(self.fx, cx, by - size * 0.6 * (s.velocity > 0 and 1 or -1), math.ceil(glow * 5), hot,
+			80, 160 + 400 * glow, back, 0.35, 0.25 + 0.3 * glow, 0.05)
+		circle(cx, by, size + 3 + 6 * glow, vmath.vector4(hr, hg, hb, 0.5 * glow))
+		circle(cx, by, size + 8 + 12 * glow, vmath.vector4(hr, hg, hb, 0.2 * glow))
+	end
+	if self.heat.t >= s.ball.burns then
+		-- Past its burn point the ball is on fire: smoke and embers, and a label.
+		fx.sparks(self.fx, cx, by, 2, COL.SMOKE, 20, 80, math.pi / 2, 1.2, 1.0, -0.15)
+		if (self.fire_wait or 0) <= self.time then
+			self.fire_wait = self.time + 0.7
+			sfx.play(self.sfx, "fire")
+		end
+		K.wtext("BURNING", cx + size + 14, by - 14, vmath.vector4(hr, hg, hb, 0.6 + 0.4 * math.sin(self.time * 20)))
+	end
+	if self.splash then
+		self.splash = false
+		local up = s.velocity > 0 and math.pi / 2 or -math.pi / 2
+		fx.sparks(self.fx, cx, by, 36, COL.WATER_EDGE, 120, 520, up, 0.9, 0.6, 0.8)
+		fx.sparks(self.fx, cx, by, 16, COL.WATER_EDGE, 60, 200, nil, nil, 0.5, 0.5)
+		fx.ring(self.fx, cx, by, 6, 60, COL.WATER_EDGE, 0.3, 2)
+		sfx.play(self.sfx, "splash", { speed = s.velocity })
+	end
+	if self.in_water and sim_dt > 0 then
+		fx.sparks(self.fx, cx + (math.random() - 0.5) * size * 2, by, 1, COL.WATER_EDGE, 20, 80, math.pi / 2, 0.4, 0.6, -0.2)
+		-- A trail of bubbles shed by the ball, rising behind it.
+		self.ball_bubbles = self.ball_bubbles or {}
+		if #self.ball_bubbles < K.BALL_BUBBLES and math.random() < 0.5 then
+			table.insert(self.ball_bubbles, { x = cx + (math.random() - 0.5) * size * 1.6, h = s.height, r = 1 + math.random() * 2.5, age = 0 })
+		end
+	end
+	for i = #(self.ball_bubbles or {}), 1, -1 do
+		local b = self.ball_bubbles[i]
+		b.age = b.age + sim_dt
+		b.h = b.h + sim_dt * 3
+		local z = growth.zone_at(s, b.h, 1)
+		if b.age > 2 or not z or (z.real or z.medium) < growth.LIQUID then
+			table.remove(self.ball_bubbles, i)
+		else
+			bubble(b.x + 2 * math.sin(b.age * 8 + i), view.height_to_y(cam, b.h) + oy, b.r * math.max(0.5, ZOOM), vmath.vector4(0.8, 0.95, 1, 0.8 * (1 - b.age / 2)))
+		end
+	end
+	if self.steam then
+		self.steam = false
+		fx.sparks(self.fx, cx, by, 40, COL.STEAM, 60, 300, math.pi / 2, 1.4, 1.0, -0.3)
+		sfx.play(self.sfx, "steam")
+		fx.ring(self.fx, cx, by, 6, 70, COL.STEAM, 0.4, 2)
+	end
+	local tail = math.max(0, self.body.x) * 1.4 -- how far the back of a stretched ball trails
+	for r = -ry, ry, 0.8 do
+		local u = r / ry
+		local w = rx * math.sqrt(math.max(0, 1 - u * u))
+		-- The back half (away from the motion) narrows into a teardrop.
+		if u * self.body_dir < 0 then w = w * (1 - tail * math.abs(u) * 0.5) end
+		line(cx - w, by + r, cx + w, by + r, ball_color)
+	end
+	draw_stacks(self, s, cx, by, size)
+
+	-- The challenge's pips: one per shift needed, lit as they are met.
+	local ch = self.challenge
+	if ch.active then
+		for k = 1, challenge.NEEDED do
+			-- Above the ball when it falls, below it when it rises, so the pips
+			-- never sit on the trail.
+			local py = by + (s.velocity > 0 and -1 or 1) * (size + 18)
+			local px = cx - (challenge.NEEDED - 1) * 9 + (k - 1) * 18
+			local lit = k <= ch.hits
+			local pc = lit and READY or vmath.vector4(1, 1, 1, 0.35)
+			circle(px, py, 4, pc)
+			if lit then circle(px, py, 2, pc) end
+		end
+	end
+	if self.challenge_flash > 0 then
+		circle(cx, by, size + 10 + (1 - self.challenge_flash) * 90, vmath.vector4(READY.x, READY.y, READY.z, self.challenge_flash))
+	end
+
+	-- Timing word for the last shift, rising from the ball.
+	if self.grade and self.grade_age < K.GRADE_LIFE then
+		local g = self.grade
+		local fade = 1 - self.grade_age / K.GRADE_LIFE
+		K.wtext(g.text, cx + 20, by + 10 + 45 * (1 - (1 - self.grade_age / K.GRADE_LIFE) ^ 3), vmath.vector4(g.color.x, g.color.y, g.color.z, fade))
+	end
+
+	local next_i = growth.next_line(s)
+	local next_type = growth.line_type(s, next_i)
+	local need = next_type and growth.strength(s, next_i) or 0
+	local speed = growth.speed(s)
+	-- The speed the ball will hit the next line with; a ball that turns back or
+	-- rests before the line shows its speed now and cannot break it.
+	local _, line_hit = growth.next_line_hit(s)
+	local force = line_hit or speed
+
+	-- Slow motion frame: black bars slide in at the top and bottom. The
+	-- render script blurs, greys and darkens the world behind them.
+	if bullet > 0 then
+		local bar = math.floor(UI.LETTERBOX * bullet)
+		if bar > 0 then
+			fill(0, 0, view.WIDTH, bar, BLACK)
+			fill(0, view.HEIGHT - bar, view.WIDTH, view.HEIGHT, BLACK)
+		end
+	end
+
+	if self.in_water then
+		-- Underwater: the screen's edges fade to blue.
+		for d = 0, 60, 4 do
+			local c = vmath.vector4(0.1, 0.35, 0.8, 0.3 * (1 - d / 60))
+			ui_line(d, 0, d, view.HEIGHT, c)
+			ui_line(view.WIDTH - d, 0, view.WIDTH - d, view.HEIGHT, c)
+			ui_line(0, d, view.WIDTH, d, c)
+			ui_line(0, view.HEIGHT - d, view.WIDTH, view.HEIGHT - d, c)
+		end
+	end
+
+	-- Screen edge in the gravity colour, flaring when gravity shifts.
+	if self.edge_flash > 0 then
+		local ec = vmath.vector4(gc.x, gc.y, gc.z, 0.6 * self.edge_flash)
+		for k = 0, 5 do
+			local a = vmath.vector4(ec.x, ec.y, ec.z, ec.w * (1 - k / 6))
+			ui_line(k, 0, k, view.HEIGHT, a)
+			ui_line(view.WIDTH - k, 0, view.WIDTH - k, view.HEIGHT, a)
+			ui_line(0, k, view.WIDTH, k, a)
+			ui_line(0, view.HEIGHT - k, view.WIDTH, view.HEIGHT - k, a)
+		end
+	end
+
+	-- Force bar: the speed the ball will hit the next line with, on a log scale from 1
+	-- to meter_max with a mark at every tenfold. When the force nears the end,
+	-- the scale grows tenfold. The mark in a wall's colour is what the next
+	-- wall needs; the bar turns green when the ball will break the next line.
+	if force > 0.9 * self.meter_max then
+		self.meter_max = self.meter_max * 10
+		self.meter_grow = 1
+	end
+	local function bar_x(f) return UI.METER_X + UI.METER_WIDTH * view.meter_fraction(f, self.meter_max) end
+	local ready = not next_type or (line_hit ~= nil and line_hit * growth.power(s) >= need)
+	local fx = bar_x(force)
+	fill(UI.METER_X - 2, UI.METER_Y - 2, UI.METER_X + UI.METER_WIDTH + 2, UI.METER_Y + UI.METER_THICK + 1, BLACK)
+	fill(UI.METER_X, UI.METER_Y, fx, UI.METER_Y + UI.METER_THICK - 1, ready and READY or BALL)
+	local frame = self.meter_grow > 0 and mix(WHITE, READY, self.meter_grow) or WHITE
+	ui_line(UI.METER_X, UI.METER_Y + UI.METER_THICK + 2, UI.METER_X + UI.METER_WIDTH, UI.METER_Y + UI.METER_THICK + 2, frame)
+	ui_line(UI.METER_X, UI.METER_Y - 3, UI.METER_X + UI.METER_WIDTH, UI.METER_Y - 3, frame)
+	local f = 1
+	while f <= self.meter_max do
+		local x = bar_x(f)
+		ui_line(x, UI.METER_Y - 8, x, UI.METER_Y - 3, WHITE)
+		f = f * 10
+	end
+	if next_type and next_type.name ~= "paper" then
+		local nx = bar_x(need)
+		local nc = LOOK[next_type.name].color
+		for k = -1, 1 do ui_line(nx + k, UI.METER_Y - 6, nx + k, UI.METER_Y + UI.METER_THICK + 6, nc) end
+		-- Kept inside the bar's width so a long name never runs toward the ball.
+		local need_text = string.format("%s needs %s", LOOK[next_type.name].label, units.speed(need))
+		text(need_text, math.min(nx - 20, UI.METER_X + UI.METER_WIDTH - K.GLYPH_WIDTH * #need_text),
+			UI.METER_Y + UI.METER_THICK + 22, nc)
+	end
+	text("NEXT HIT SPEED  " .. units.speed(force), UI.METER_X, UI.METER_Y - 16, ready and READY or WHITE)
+	do
+		local tc = glow > 0 and hot or WHITE
+		local name = growth.is_super(s) and (growth.SUPER[s.ball.name].label .. " BALL")
+			or s.ball.name:upper() .. " BALL" .. ((s.ball.stacks or 1) > 1 and (" LV " .. s.ball.stacks) or "")
+		local width = s.radius * 2 < 1 and string.format("%.0f cm", s.radius * 200) or string.format("%.1f m", s.radius * 2)
+		text(string.format("%s, %s wide", name, width), UI.METER_X, UI.METER_Y - 70, tc)
+		-- The ball's temperature in Celsius, and the point where it catches fire.
+		local burning = self.heat.t >= s.ball.burns
+		-- Lines below the ball's name wrap to the panel's width, so they never
+		-- run over the tunnel.
+		local wrap_chars = math.floor((UI.PANEL_RIGHT - UI.METER_X) / K.GLYPH_WIDTH)
+		local info_y = UI.METER_Y - 88
+		local heat_text = string.format("BALL HEAT %d C, %s %d C", math.floor(self.heat.t - 273.15 + 0.5),
+			burning and "ON FIRE, past" or "catches fire at", math.floor(s.ball.burns - 273.15 + 0.5))
+		for _, l in ipairs(hud.wrap(heat_text, wrap_chars)) do
+			text(l, UI.METER_X, info_y, burning and hot or tc)
+			info_y = info_y - 18
+		end
+		-- The energy of the next hit as something everyone knows, once the ball
+		-- has hit or broken something and the comparison means something.
+		if energy.has_hit(s.hits, s.broken) then
+			local j = energy.joules(s.ball.density, s.radius, force)
+			for _, l in ipairs(hud.wrap(energy.describe(j), wrap_chars)) do
+				text(l, UI.METER_X, info_y, vmath.vector4(1, 1, 1, 0.8))
+				info_y = info_y - 18
+			end
+		end
+		-- Speed and acceleration now, each in the unit that suits its size.
+		text("SPEED NOW " .. units.speed(s.velocity), UI.METER_X, UI.METER_Y - 34, WHITE)
+		text("ACCELERATION " .. units.accel(growth.acceleration(s)), UI.METER_X, UI.METER_Y - 52, WHITE)
+	end
+	local top_speed = growth.top_speed(s)
+	if top_speed < math.huge and force >= 0.25 * top_speed then
+		-- The air's limit, shown once the ball nears it: pumping closes in on
+		-- it and never passes it.
+		local air_text = "AIR TOP SPEED " .. units.speed(top_speed)
+		local tx = bar_x(top_speed)
+		for k = 0, 2 do ui_line(tx + k, UI.METER_Y - 4, tx + k, UI.METER_Y + UI.METER_THICK + 4, LATE) end
+		text(air_text, UI.METER_X + 200, UI.METER_Y - 34, LATE)
+	end
+	if self.meter_grow > 0 then
+		text("BAR NOW TO " .. units.speed(self.meter_max), UI.METER_X + 250, UI.METER_Y - 16,
+			vmath.vector4(READY.x, READY.y, READY.z, self.meter_grow))
+	end
+
+	-- Gravity indicator beside the force bar: a big arrow the way gravity
+	-- pulls, in its colour, with its direction and how strong it has grown.
+	do
+		local d = s.gravity_dir * (K.FLIP and -1 or 1) -- the way gravity pulls on screen
+		local size = 22 + 6 * self.shift_glow
+		for k = -2, 2 do
+			ui_line(UI.GRAVITY_X + k, UI.GRAVITY_Y - size * d, UI.GRAVITY_X + k, UI.GRAVITY_Y + size * d, gc)
+		end
+		for k = 0, 3 do
+			local tip_y = UI.GRAVITY_Y + (size - k) * d
+			ui_line(UI.GRAVITY_X - 14, tip_y - 14 * d, UI.GRAVITY_X, tip_y, gc)
+			ui_line(UI.GRAVITY_X, tip_y, UI.GRAVITY_X + 14, tip_y - 14 * d, gc)
+		end
+		local mult = s.gravity / s.base_gravity
+		local gtext = d > 0 and "GRAVITY UP" or "GRAVITY DOWN"
+		if mult >= 1.005 then gtext = gtext .. string.format(", %.3gx stronger", mult) end
+		if self.gravity_pop > 0 then
+			local pc = self.gravity_pop_sign > 0 and READY or LATE
+			text(self.gravity_pop_sign > 0 and "+" or "-", UI.GRAVITY_X + 26 + 8 * #gtext + 6,
+				UI.GRAVITY_Y + 6 + 14 * (1 - self.gravity_pop), vmath.vector4(pc.x, pc.y, pc.z, self.gravity_pop))
+		end
+		text(gtext, UI.GRAVITY_X + 26, UI.GRAVITY_Y + 6, self.core_flash > 0 and mix(gc, CORE, self.core_flash) or gc)
+	end
+
+	if self.slow_store > 0 then
+		local w = 120 * math.min(1, self.slow_store / K.SLOW_CHARGE)
+		fill(UI.GRAVITY_X - 22, UI.GRAVITY_Y - 46, UI.GRAVITY_X - 22 + w, UI.GRAVITY_Y - 40, SLOW_COLOR)
+		-- The control hint shows until the stored time has been spent once.
+		text(string.format("SLOW-MO %.1fs%s", self.slow_store, self.slow_used and "" or "  hold SHIFT, RIGHT CLICK or touch here"),
+			UI.GRAVITY_X - 22, UI.GRAVITY_Y + 44, SLOW_COLOR)
+	end
+
+	-- Tunnel map on the right: the whole tunnel from floor to exit, walls and
+	-- cores as coloured ticks, broken lines dimmed, and the ball as a dot.
+	do
+		local total = #s.layout
+		local span = s.gap + total + run.EXIT_LINES
+		local function map_y(h)
+			return UI.MAP_BOTTOM + (UI.MAP_TOP - UI.MAP_BOTTOM) * math.max(0, math.min(1, h / span))
+		end
+		local mh = UI.MAP_HALF
+		local dim = vmath.vector4(0.35, 0.35, 0.4, 1)
+		-- The tunnel's two walls, in the gravity colour, and the stack of
+		-- unbroken lines filled faintly between them.
+		local wall = mix(WHITE, gc, 0.5)
+		ui_line(UI.MAP_X - mh, UI.MAP_BOTTOM, UI.MAP_X - mh, UI.MAP_TOP, wall)
+		ui_line(UI.MAP_X + mh, UI.MAP_BOTTOM, UI.MAP_X + mh, UI.MAP_TOP, wall)
+		local y0, y1 = map_y(s.gap + s.broken), map_y(s.gap + total)
+		for y = y0, y1, 3 do ui_line(UI.MAP_X - mh + 2, y, UI.MAP_X + mh - 2, y, vmath.vector4(0.5, 0.5, 0.55, 0.35)) end
+		for _, z in ipairs(s.zones or {}) do
+			local za, zb = map_y(z.from), math.max(map_y(z.to), map_y(z.from) + 2)
+			local ml = MEDIUM_LOOK[z.kind] or MEDIUM_LOOK.water
+			for y = za, zb, 1 do ui_line(UI.MAP_X - mh, y, UI.MAP_X + mh, y, ml.edge) end
+		end
+		for k = 0, 2 do ui_line(UI.MAP_X - mh - 6, UI.MAP_BOTTOM - k, UI.MAP_X + mh + 6, UI.MAP_BOTTOM - k, s.spring > 0 and SPRING_FLOOR or WHITE) end
+		ui_line(UI.MAP_X - mh - 6, UI.MAP_TOP, UI.MAP_X + mh + 6, UI.MAP_TOP, READY)
+		text(hud.exit_label(s.broken, total), UI.MAP_X - 36, UI.MAP_TOP + 18, READY)
+		for i = s.broken + 1, total do
+			local lt = s.layout[i]
+			if lt.name ~= "paper" then
+				local y = map_y(s.gap + i)
+				local mc = LOOK[lt.name].color
+				local w = mh + math.min(10, lt.force)
+				for k = 0, 2 do ui_line(UI.MAP_X - w, y + k, UI.MAP_X + w, y + k, mc) end
+			end
+		end
+		if self.turn then
+			local yt = map_y(self.turn)
+			for x = UI.MAP_X - mh - 8, UI.MAP_X + mh + 8, 8 do
+				for k = 0, 1 do ui_line(x, yt + k, x + 5, yt + k, gc) end
+			end
+			text("TURN", UI.MAP_X + mh + 12, yt + 6, gc)
+		end
+		local yb = map_y(s.height)
+		-- The map's ball, in the same colours as the real one: green while a
+		-- shift adds speed, orange when it is late. A ring closes on it before
+		-- each bounce, and SHIFT flashes beside it at the moment to press.
+		local mv = growth.shift_value(s)
+		local mball = mv > 0 and mix(BALL, CUE, mv) or (mv < 0 and mix(BALL, LATE, 0.6) or BALL)
+		local mr = 6
+		for r = -mr, mr, 1 do
+			local w = math.sqrt(mr * mr - r * r)
+			ui_line(UI.MAP_X - w, yb + r, UI.MAP_X + w, yb + r, mball)
+		end
+		local function map_ring(rad, c)
+			for i = 0, 19 do
+				local a1, a2 = i / 20 * 6.2832, (i + 1) / 20 * 6.2832
+				ui_line(UI.MAP_X + rad * math.cos(a1), yb + rad * math.sin(a1), UI.MAP_X + rad * math.cos(a2), yb + rad * math.sin(a2), c)
+			end
+		end
+		local t_hit = growth.time_to_hit(s)
+		if mv <= 0 and t_hit and t_hit < K.CUE_LEAD then
+			local k = t_hit / K.CUE_LEAD
+			local c = vmath.vector4(CUE.x, CUE.y, CUE.z, 1 - k)
+			map_ring(mr + 3 + 40 * k * k, c)
+			map_ring(mr + 4 + 40 * k * k, c)
+		end
+		if mv > 0 then
+			local pulse = 0.5 + 0.5 * math.sin(self.time * 30)
+			map_ring(mr + 3 + 4 * mv * pulse, vmath.vector4(CUE.x, CUE.y, CUE.z, mv))
+			text("SHIFT NOW!", UI.MAP_X - mh - 56, yb + 6, vmath.vector4(CUE.x, CUE.y, CUE.z, 0.4 + 0.6 * mv))
+		end
+		if self.challenge.active then
+			for k = 1, challenge.NEEDED do
+				local lit = k <= self.challenge.hits
+				local px = UI.MAP_X - mh - 4 - (challenge.NEEDED - k) * 9
+				for r = -3, 3 do
+					local w = math.sqrt(9 - r * r)
+					ui_line(px - w, yb - 20 + r, px + w, yb - 20 + r, lit and READY or vmath.vector4(1, 1, 1, 0.3))
+				end
+			end
+		end
+		-- Which way gravity pulls, beside the map's ball.
+		local ax = UI.MAP_X + mh + 10
+		for k = 0, 1 do
+			ui_line(ax + k, yb - 8 * s.gravity_dir, ax + k, yb + 8 * s.gravity_dir, gc)
+			ui_line(ax - 5, yb + 3 * s.gravity_dir, ax + k, yb + 8 * s.gravity_dir, gc)
+			ui_line(ax + 5, yb + 3 * s.gravity_dir, ax + k, yb + 8 * s.gravity_dir, gc)
+		end
+		text(string.format("TUNNEL %d/%d", self.run.tunnel, levels.tunnel_count(self.level)), UI.MAP_X - 44, UI.MAP_BOTTOM - 16, WHITE)
+	end
+
+	-- Teaching: how to shift until the first shift, and how to pump the first
+	-- time a wall throws the ball back. Each hint shows once: it fades in,
+	-- stays at least K.HINT_HOLD seconds, then fades out, at a fixed spot.
+	local want
+	if self.clear_time then
+		want = nil
+	elseif #self.items.list > 0 and self.items_taken == 0 then
+		want = "Click an item to take it\nbefore it fades away"
+	elseif self.shifts == 0 and self.level == 1 then
+		want = "Press SPACE or CLICK to shift gravity.\nThe ball turns and flies the other way."
+	elseif s.hits >= 2 and self.shifts < 8 and self.run.tunnel == 1 and self.level == 1 then
+		want = "Shift gravity right after each bounce\nto hit harder every time."
+	elseif s.spring > 0 and s.springs == 0 then
+		want = "Elastic floor: let the ball fall onto it\n(gravity DOWN) and it is launched."
+	elseif growth.cleared(s) and s.gravity_dir < 0 and not self.clear_time then
+		want = "Tunnel clear!\nShift gravity UP to fly to the exit."
+	end
+	if want and not self.hint_seen[want] and not self.hint then
+		self.hint, self.hint_age, self.hint_out = want, 0, nil
+		self.hint_seen[want] = true
+	end
+	if self.hint and self.clear_time then self.hint, self.hint_out = nil, nil end
+	if self.hint then
+		self.hint_age = self.hint_age + dt
+		local a = math.min(1, self.hint_age / K.HINT_FADE)
+		if not self.hint_out and self.hint ~= want and self.hint_age >= K.HINT_HOLD then self.hint_out = 0 end
+		if self.hint_out then
+			self.hint_out = self.hint_out + dt
+			a = math.max(0, 1 - self.hint_out / K.HINT_FADE)
+		end
+		text(self.hint, UI.HINT_X, UI.HINT_Y, vmath.vector4(1, 1, 1, a))
+		if a == 0 and self.hint_out then self.hint, self.hint_out = nil, nil end
+	end
+	-- The tunnel's name, shown as it begins.
+	if self.banner_age < 2 then
+		text(self.banner, view.CENTER_X - 30, view.HEIGHT - 60 + 40 * (1 - math.min(1, self.banner_age * 4)) ^ 3, vmath.vector4(1, 1, 1, 1 - self.banner_age / 2))
+	end
+
+	local level = levels.get(self.level)
+	if self.clear_time then
+		local last = false
+		go.set("#hud", "scale", vmath.vector3(1, 1, 1))
+		go.set("#hud", "text", string.format("LEVEL %d  %s  CLEAR\nscore  %s  (best %s)\nbest chain  %s lines\ntime  %.1f s\n%s\n%s",
+			self.level, level.name, view.format(self.run.score), view.format(K.records.best_score(self.records, self.level)),
+			view.format(self.run.best_chain), self.clear_time, self.new_best or "",
+			last and "all levels clear!" or "Next level: gravity resets. You keep your speed, ball and elastic floor."))
+		self.clear_wait = self.clear_wait + dt
+		local ready = self.clear_wait >= NEXT_DELAY
+		local label = last and "PLAY AGAIN" or "NEXT LEVEL"
+		local bx, by2, bw, bh = view.CENTER_X - 110, 250, 220, 56
+		local pulse = ready and (0.6 + 0.4 * math.sin(self.clear_wait * 6)) or 0.3
+		fill(bx, by2, bx + bw, by2 + bh, vmath.vector4(0.05, 0.12, 0.08, 0.9))
+		for k = 0, 2 do
+			local c = vmath.vector4(READY.x, READY.y, READY.z, pulse)
+			ui_line(bx - k, by2 - k, bx + bw + k, by2 - k, c)
+			ui_line(bx - k, by2 + bh + k, bx + bw + k, by2 + bh + k, c)
+			ui_line(bx - k, by2 - k, bx - k, by2 + bh + k, c)
+			ui_line(bx + bw + k, by2 - k, bx + bw + k, by2 + bh + k, c)
+		end
+		text(label, view.CENTER_X - 4 * #label, by2 + bh / 2 + 6, vmath.vector4(1, 1, 1, ready and 1 or 0.4))
+		text("SPACE, CLICK or ENTER", view.CENTER_X - 80, by2 - 14, vmath.vector4(1, 1, 1, ready and 0.7 or 0.3))
+	else
+		draw_stats(self, dt)
+	end
+	if self.entry_done then
+		-- The entry is over: the camera and the zoom follow the ball again.
+		self.entry, self.entry_done = nil, false
+	end
+end
+
+function on_input(self, action_id, action)
+	if action_id == hash("down") or action_id == hash("slow") then
+		self.slow_held = not action.released
+		return
+	end
+	-- On a touch screen, a touch held on the slow-mo button slows time.
+	if action_id == hash("touch") and self.slow_touch then
+		if action.released then self.slow_touch, self.slow_held = false, false end
+		return
+	end
+	if action_id == hash("touch") and action.pressed and self.slow_store > 0
+		and hud.slow_button_has(UI.GRAVITY_X, UI.GRAVITY_Y, action.x, action.y) then
+		self.slow_touch, self.slow_held = true, true
+		return
+	end
+	if not action.pressed then return end
+	if action_id == hash("look") then
+		local current = person_look or figures.look_for_level(self.level)
+		for k, name in ipairs(figures.LOOKS) do
+			if name == current then
+				person_look = figures.LOOKS[k % #figures.LOOKS + 1]
+				break
+			end
+		end
+		return
+	end
+	if (action_id == hash("action") or action_id == hash("touch")) and self.clear_time then
+		if self.time - self.clear_time >= NEXT_DELAY or self.clear_wait >= NEXT_DELAY then next_level(self) end
+		return
+	end
+	if action_id == hash("touch") and take_item(self, action.x, action.y) then return end
+	if self.focus_age > 0 and (action_id == hash("touch") or action_id == hash("action")) then
+		return
+	end
+	if action_id == hash("action") or action_id == hash("touch") then
+		self.intro = false
+		local value, kind = run.shift(self.run)
+		self.grade = grade(value)
+		if kind == "perfect" then
+			self.grade = { text = "PERFECT", color = self.grade.color }
+			self.gravity_pop, self.gravity_pop_sign = 1, 1
+		elseif kind == "mistake" then
+			self.grade = { text = value < 0 and "LATE" or "BAD TIMING", color = LATE }
+			self.gravity_pop, self.gravity_pop_sign = 1, -1
+		end
+		if self.grade then self.grade_age = 0 end
+		local result = challenge.shift(self.challenge, value, kind)
+		if result == "start" then
+			self.banner = "CHALLENGE: 5 GOOD SHIFTS IN A ROW = " .. challenge.reward(self.challenge).label
+			self.banner_age = 0
+		elseif result == "fail" then
+			self.banner = "challenge missed"
+			self.banner_age = 1
+		elseif type(result) == "table" then
+			-- The reward: the ball turns into another material, or the floor
+			-- turns elastic.
+			local s = self.state
+			if result.kind == "ball" then
+				growth.become(s, result.ball)
+			else
+				growth.add_spring(s, result.charges)
+			end
+			self.banner = result.label .. "!"
+			self.banner_age = 0
+			self.challenge_flash = 1
+			self.edge_flash = 1
+			self.trauma = math.min(1, self.trauma + 0.4)
+			sfx.play(self.sfx, "pickup_rare")
+		end
+		self.nudge = 1
+		self.trauma = math.min(1, self.trauma + 0.05)
+		self.shift_glow = 1
+		sfx.play(self.sfx, self.state.gravity_dir > 0 and "shift_up" or "shift_down")
+		self.edge_flash = 1
+		self.shifts = self.shifts + 1
+		log("shift " .. (self.state.gravity_dir > 0 and "up" or "down"))
+	elseif action_id == hash("confirm") and self.clear_time then
+		next_level(self)
+	elseif action_id == hash("confirm") or action_id == hash("back") then
+		-- Restarting asks for a second press within RESET_CONFIRM seconds, so
+		-- a stray key never throws away a run.
+		if self.reset_key == action_id and self.time - self.reset_at <= RESET_CONFIRM then
+			self.reset_key = nil
+			if action_id == hash("back") then self.level, self.level_carry = 1, nil end
+			restart(self)
+		else
+			self.reset_key, self.reset_at = action_id, self.time
+			self.banner = action_id == hash("back") and "Press ESC again to go back to level 1"
+				or "Press ENTER again to restart this level"
+			self.banner_age = 0
+		end
+	end
+end

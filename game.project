@@ -1,0 +1,26 @@
+[bootstrap]
+main_collection = /main/main.collectionc
+render = /render/game.renderc
+
+[input]
+game_binding = /input/game.input_bindingc
+
+[display]
+width = 960
+height = 640
+
+[project]
+title = Gravity Shift
+version = 1.0.0
+
+[sound]
+max_component_count = 128
+max_sound_data = 256
+max_sound_buffers = 256
+max_sound_sources = 64
+max_sound_instances = 256
+
+[html5]
+scale_mode = fit
+show_fullscreen_button = 0
+show_made_with_defold = 0

@@ -1,0 +1,14 @@
+#version 140
+
+// Covers the whole screen: the quad's texture coordinates (0 to 1) become
+// clip-space positions (-1 to 1), so the quad's own transform is unused.
+in highp vec4 position;
+in mediump vec2 texcoord0;
+
+out mediump vec2 var_uv;
+
+void main()
+{
+    var_uv = texcoord0;
+    gl_Position = vec4(texcoord0 * 2.0 - 1.0, 0.0, 1.0);
+}
